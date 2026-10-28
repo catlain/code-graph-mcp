@@ -211,6 +211,18 @@ pub fn serve_non_project_stub<R: BufRead, W: Write>(
     Ok(())
 }
 
+/// Flags for the `serve` subcommand (fork feature). Upstream serve takes no
+/// flags and resolves the project root from the CWD inside `run_serve`; the
+/// fork's `--project-root PATH` lets a launcher pin the served root regardless
+/// of CWD — and skips the non-project-cwd stub guard, since naming a root is
+/// explicit intent (the guard protects only the CWD-inferred case).
+#[derive(clap::Parser, Debug)]
+#[command(name = "code-graph-mcp serve", about = "Serve MCP tools over stdio")]
+pub struct ServeArgs {
+    #[arg(long, value_name = "PATH", help = "Explicit project root to serve")]
+    pub project_root: Option<PathBuf>,
+}
+
 /// No index where a query looked. A type rather than a message, so `main` can
 /// tell it from every other failure and also say it on stdout: agents query a
 /// scratch clone as `code-graph-mcp show X 2>/dev/null | head`, where a

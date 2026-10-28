@@ -46,6 +46,12 @@ pub struct IncrementalIndexArgs {
     /// so the only way to learn what an index run did was to scrape prose.
     #[arg(long)]
     pub json: bool,
+    /// Explicit project root: index this directory instead of resolving
+    /// from the CWD. Also skips the .git-anchor guard in main() — an
+    /// explicitly named root is a deliberate choice; the guard protects
+    /// only the CWD-inferred case.
+    #[arg(long, value_name = "PATH")]
+    pub project_root: Option<std::path::PathBuf>,
 }
 
 /// Run incremental index update.
@@ -569,6 +575,10 @@ pub struct RebuildIndexArgs {
     /// atomic swap has succeeded (progress stays on stderr).
     #[arg(long)]
     pub json: bool,
+    /// Explicit project root (fork feature): rebuild this directory's index
+    /// instead of resolving from the CWD.
+    #[arg(long, value_name = "PATH")]
+    pub project_root: Option<std::path::PathBuf>,
 }
 
 pub fn cmd_rebuild_index(project_root: &Path, args: RebuildIndexArgs) -> Result<()> {

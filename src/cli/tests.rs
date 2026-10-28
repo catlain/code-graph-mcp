@@ -3136,3 +3136,74 @@ fn read_source_context_reports_the_range_it_actually_covers() {
     // omittable (and keeps a `context_lines: 0` response byte-identical).
     check(4, 6, 0, (4, 6));
 }
+
+// ---------------------------------------------------------------------------
+// Fork feature: --project-root (explicit project root for incremental-index /
+// rebuild-index / serve). Three behaviors pinned: the explicit path must be a
+// real directory (a typo'd root silently indexing the wrong tree is the worst
+// failure mode), the override wins over CWD inference, and the flag parses on
+// all three clap surfaces.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn validate_explicit_project_root_names_missing_path_and_accepts_real_dir() {
+    let real = tempfile::TempDir::new().unwrap();
+    // A real directory passes through untouched.
+    assert_eq!(
+        crate::cli::paths::validate_explicit_project_root(real.path().to_path_buf()).unwrap(),
+        real.path()
+    );
+
+    // A missing path is a NotFound naming the path (a typo'd root must not
+    // silently index somewhere else, and the message must say where it looked).
+    let missing = real.path().join("no-such-dir");
+    let err = crate::cli::paths::validate_explicit_project_root(missing.clone()).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "err: {err}");
+    assert!(
+        err.to_string().contains(missing.to_str().unwrap()),
+        "error must name the rejected path: {err}"
+    );
+}
+
+#[test]
+fn resolve_root_with_override_prefers_explicit_root_over_cwd_inference() {
+    let explicit = tempfile::TempDir::new().unwrap();
+    // Some(root): returned as-is — never mind that the test CWD is unrelated.
+    assert_eq!(
+        crate::cli::paths::resolve_root_with_override(Some(explicit.path().to_path_buf())).unwrap(),
+        explicit.path()
+    );
+    // None: falls back to CWD inference; pin that it is deterministic across
+    // two calls (its exact value depends on where tests run, which is fine).
+    let a = crate::cli::paths::resolve_root_with_override(None).unwrap();
+    let b = crate::cli::paths::resolve_root_with_override(None).unwrap();
+    assert_eq!(a, b, "None must fall back to CWD inference, stably");
+}
+
+#[test]
+fn project_root_flag_parses_on_all_three_clap_surfaces() {
+    use clap::Parser as _;
+    let dir = tempfile::TempDir::new().unwrap();
+    let path_str = dir.path().to_str().unwrap().to_string();
+
+    let idx = crate::cli::IncrementalIndexArgs::try_parse_from([
+        "bin", "--project-root", &path_str,
+    ])
+    .unwrap();
+    assert_eq!(idx.project_root.as_deref(), Some(std::path::Path::new(&path_str)));
+
+    let rebuild = crate::cli::RebuildIndexArgs::try_parse_from([
+        "bin", "--project-root", &path_str,
+    ])
+    .unwrap();
+    assert_eq!(
+        rebuild.project_root.as_deref(),
+        Some(std::path::Path::new(&path_str))
+    );
+
+    let serve = crate::cli::ServeArgs::try_parse_from(["bin", "--project-root", &path_str]).unwrap();
+    assert_eq!(serve.project_root.as_deref(), Some(std::path::Path::new(&path_str)));
+
+    // And the flag is optional on every surface (bare invocation still parses).
+    assert!(crate::cli::ServeArgs::try_parse_from(["bin"]).unwrap().project_root.is_none());
+}

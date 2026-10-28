@@ -439,6 +439,12 @@ fn scan_keeps_key(rel_str: &str) -> bool {
 /// `node_modules` got a row the next incremental scan deleted, and while it
 /// lived its symbols made same-named ones ambiguous.
 pub(crate) fn scan_would_store(root: &Path, rel: &str) -> bool {
+    // `_codegraph_links/` files live behind symlinks the main walk refuses to
+    // follow (the no-symlink invariant above), so the walk below can never
+    // see them; consult the dedicated links walk instead.
+    if rel.starts_with("_codegraph_links/") {
+        return walk_codegraph_links(root).iter().any(|(r, _)| r == rel);
+    }
     if !names_a_scanned_file(root, rel) || !scan_keeps_key(rel) {
         return false;
     }
@@ -456,6 +462,39 @@ pub(crate) fn scan_would_store(root: &Path, rel: &str) -> bool {
                     .strip_prefix(root)
                     .is_ok_and(|r| normalize_rel_path(r) == rel)
         })
+}
+
+/// Walk `_codegraph_links/` with ignore filtering disabled, so projects linked
+/// there (symlinks or Windows junctions to external repos) are indexed even
+/// when `.gitignore` excludes the directory — the common setup, since git
+/// should not track the links. Keys are relative to `root`, the same spelling
+/// the main walk uses, so the two lists merge without translation.
+fn walk_codegraph_links(root: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let links_dir = root.join("_codegraph_links");
+    if !links_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    let walker = WalkBuilder::new(&links_dir)
+        .hidden(true)
+        .git_ignore(false) // intentionally bypass .gitignore for this dir
+        .git_global(false)
+        .git_exclude(false)
+        .follow_links(true)
+        .build();
+    for entry in walker.flatten() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(rel) = path.strip_prefix(root) {
+            let rel_str = normalize_rel_path(rel);
+            if scan_keeps_key(&rel_str) {
+                paths.push((rel_str, path.to_path_buf()));
+            }
+        }
+    }
+    paths
 }
 
 /// The walk WITHOUT the hashing — every eligible `(relative, absolute)` pair.
@@ -500,6 +539,17 @@ pub fn walk_indexable_files(root: &Path) -> Result<Vec<(String, std::path::PathB
         }
     }
     warn_skipped_symlinks(&skipped_symlinks);
+
+    // Merge `_codegraph_links/` files (bypasses gitignore; the dir holds
+    // symlinks/junctions to external projects the scan must also index).
+    // Deduped against the main walk, which on Windows may descend a junction
+    // as a plain directory and already list the same keys.
+    let existing: HashSet<_> = file_paths.iter().map(|(r, _)| r.clone()).collect();
+    file_paths.extend(
+        walk_codegraph_links(root)
+            .into_iter()
+            .filter(|(rel_str, _)| !existing.contains(rel_str)),
+    );
 
     Ok(file_paths)
 }
@@ -693,6 +743,16 @@ pub fn scan_directory_cached(
 
     // Hash files in parallel
     warn_skipped_symlinks(&skipped_symlinks);
+
+    // Merge `_codegraph_links/` files (bypasses gitignore) before hashing.
+    // They hash unconditionally — no dir-mtime shortcut applies — and are
+    // deduped against the main walk (junctions may be descended twice).
+    let existing: HashSet<_> = files_to_hash.iter().map(|(r, _)| r.clone()).collect();
+    files_to_hash.extend(
+        walk_codegraph_links(root)
+            .into_iter()
+            .filter(|(rel_str, _)| !existing.contains(rel_str)),
+    );
     hashes.extend(hash_files_parallel(&files_to_hash));
 
     Ok((hashes, new_cache))

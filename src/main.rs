@@ -171,7 +171,13 @@ fn main() -> Result<()> {
     }
 
     let result = match subcommand {
-        Some("serve") | None => run_serve(),
+        Some("serve") => {
+            // Fork feature: --project-root PATH pins the served root (and skips
+            // the non-project-cwd stub guard in run_serve — explicit intent).
+            let serve_args = parse_args_json_aware::<code_graph_mcp::cli::ServeArgs>(&args);
+            run_serve(serve_args.project_root)
+        }
+        None => run_serve(None),
         Some("--help" | "-h" | "help") => {
             print_help();
             Ok(())
@@ -187,7 +193,12 @@ fn main() -> Result<()> {
                 parse_args_json_aware::<code_graph_mcp::cli::IncrementalIndexArgs>(&args);
             let quiet = idx_args.quiet;
             let no_embed = idx_args.no_embed;
-            let project_root = code_graph_mcp::cli::resolve_project_root()?;
+            // Fork feature: explicit --project-root PATH — deliberate intent, so
+            // the .git guard below is skipped for it (issue #8 protects the
+            // CWD-inferred root only).
+            let project_root = code_graph_mcp::cli::resolve_root_with_override(
+                idx_args.project_root.clone(),
+            )?;
             // Silent bail when the resolved root has neither a .git anchor nor an
             // existing index. Without this guard the PostToolUse hook would create
             // .code-graph/ in multi-repo workspace parents (issue #8).
@@ -198,7 +209,7 @@ fn main() -> Result<()> {
                 .join(code_graph_mcp::domain::CODE_GRAPH_DIR)
                 .join("index.db")
                 .exists();
-            if !has_git && !has_index {
+            if idx_args.project_root.is_none() && !has_git && !has_index {
                 if !quiet {
                     eprintln!(
                         "[code-graph] Skipping index: no .git anchor or existing .code-graph/ at {}.\n  \
@@ -229,9 +240,14 @@ fn main() -> Result<()> {
             )
         }
         Some("rebuild-index") => {
-            let project_root = code_graph_mcp::cli::resolve_project_root()?;
+            // Fork feature: --project-root works here too, with the same
+            // explicit-intent semantics (rebuild-index has no .git guard of its
+            // own — --confirm is its own gate — so this only changes the root).
             let rebuild_args =
                 parse_args_json_aware::<code_graph_mcp::cli::RebuildIndexArgs>(&args);
+            let project_root = code_graph_mcp::cli::resolve_root_with_override(
+                rebuild_args.project_root.clone(),
+            )?;
             code_graph_mcp::cli::cmd_rebuild_index(&project_root, rebuild_args)
         }
         Some("reindex") => {
@@ -741,7 +757,7 @@ fn init_tracing(default_level: &str) {
         .try_init();
 }
 
-fn run_serve() -> Result<()> {
+fn run_serve(project_root_override: Option<std::path::PathBuf>) -> Result<()> {
     init_tracing("info");
 
     // P0.1 — non-project cwd guard (Rust counterpart to mcp-launcher.js's
@@ -751,9 +767,12 @@ fn run_serve() -> Result<()> {
     // no embedding model, no `.code-graph/`, no NOISY instructions. Otherwise the
     // plugin half-activates in throwaway dirs (the ~2035 headless /tmp `claude -p`
     // calls). CODE_GRAPH_FORCE_PLUGIN_MCP=1 overrides, same as the launcher.
+    // An explicit --project-root also skips this guard — fork feature: naming
+    // a root is deliberate intent, and the guard exists to protect the
+    // CWD-inferred case only.
     let force_plugin = std::env::var("CODE_GRAPH_FORCE_PLUGIN_MCP").ok().as_deref() == Some("1");
     let cwd = std::env::current_dir()?;
-    if !force_plugin && code_graph_mcp::cli::is_non_project_cwd(&cwd) {
+    if project_root_override.is_none() && !force_plugin && code_graph_mcp::cli::is_non_project_cwd(&cwd) {
         eprintln!(
             "[code-graph] non-project cwd (no .git/manifest); serving 0 tools, \
              no index created. Set CODE_GRAPH_FORCE_PLUGIN_MCP=1 to override."
@@ -764,7 +783,7 @@ fn run_serve() -> Result<()> {
         return Ok(());
     }
 
-    let project_root = code_graph_mcp::cli::resolve_project_root()?;
+    let project_root = code_graph_mcp::cli::resolve_root_with_override(project_root_override)?;
     let server = code_graph_mcp::mcp::server::McpServer::from_project_root(&project_root)?;
     let session_start = std::time::Instant::now();
 

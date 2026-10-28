@@ -85,6 +85,36 @@ pub fn resolve_project_root() -> std::io::Result<PathBuf> {
     Ok(resolve_project_root_from(&std::env::current_dir()?))
 }
 
+/// Validate an explicit `--project-root PATH` (fork feature). Fails fast with
+/// an actionable message when the directory does not exist — a typo'd path
+/// would otherwise resolve to a valid-but-empty root and silently index
+/// nothing (or worse, per issue #8's guard-skip, create `.code-graph/` in a
+/// wrong-but-existing directory).
+pub fn validate_explicit_project_root(root: PathBuf) -> std::io::Result<PathBuf> {
+    if !root.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "--project-root directory not found: {}",
+                root.display()
+            ),
+        ));
+    }
+    Ok(root)
+}
+
+/// Resolve `--project-root` override when present, else the CWD-based default.
+/// Single resolution point shared by the main() dispatch arms so explicit and
+/// inferred roots can't diverge in behavior.
+pub fn resolve_root_with_override(
+    override_root: Option<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    match override_root {
+        Some(root) => validate_explicit_project_root(root),
+        None => resolve_project_root(),
+    }
+}
+
 /// Main-checkout root of a LINKED git worktree, or None. A linked worktree's
 /// `.git` is a FILE containing `gitdir: <main>/.git/worktrees/<name>`; a
 /// regular repo has a `.git` DIRECTORY, and a submodule's `.git` file points
