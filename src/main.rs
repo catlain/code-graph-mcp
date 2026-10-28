@@ -260,7 +260,7 @@ fn main() -> Result<()> {
             // HealthCheckArgs::resolved_format shim (--json wins, else --format,
             // else oneline), keeping cmd_health_check's `format: &str` contract.
             let hc_args = parse_args_json_aware::<code_graph_mcp::cli::HealthCheckArgs>(&args);
-            let project_root = code_graph_mcp::cli::resolve_project_root()?;
+            let project_root = code_graph_mcp::cli::resolve_root_with_override(hc_args.project_root.clone())?;
             code_graph_mcp::cli::cmd_health_check_opts(
                 &project_root,
                 hc_args.resolved_format(),

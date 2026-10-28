@@ -23,6 +23,10 @@ pub struct HealthCheckArgs {
     /// Run `PRAGMA quick_check` regardless of index size (see INTEGRITY_PRAGMA_MAX_BYTES)
     #[arg(long)]
     pub deep: bool,
+    /// Explicit project root for health reporting, bypassing the CWD-based
+    /// `resolve_project_root()` inference.
+    #[arg(long, value_name = "PATH")]
+    pub project_root: Option<std::path::PathBuf>,
 }
 
 impl HealthCheckArgs {

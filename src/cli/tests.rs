@@ -3181,7 +3181,7 @@ fn resolve_root_with_override_prefers_explicit_root_over_cwd_inference() {
 }
 
 #[test]
-fn project_root_flag_parses_on_all_three_clap_surfaces() {
+fn project_root_flag_parses_on_all_four_clap_surfaces() {
     use clap::Parser as _;
     let dir = tempfile::TempDir::new().unwrap();
     let path_str = dir.path().to_str().unwrap().to_string();
@@ -3204,6 +3204,14 @@ fn project_root_flag_parses_on_all_three_clap_surfaces() {
     let serve = crate::cli::ServeArgs::try_parse_from(["bin", "--project-root", &path_str]).unwrap();
     assert_eq!(serve.project_root.as_deref(), Some(std::path::Path::new(&path_str)));
 
+    let hc = crate::cli::HealthCheckArgs::try_parse_from([
+        "bin", "--project-root", &path_str, "--json",
+    ])
+    .unwrap();
+    assert_eq!(hc.project_root.as_deref(), Some(std::path::Path::new(&path_str)));
+    assert!(hc.json);
+
     // And the flag is optional on every surface (bare invocation still parses).
     assert!(crate::cli::ServeArgs::try_parse_from(["bin"]).unwrap().project_root.is_none());
+    assert!(crate::cli::HealthCheckArgs::try_parse_from(["bin"]).unwrap().project_root.is_none());
 }
