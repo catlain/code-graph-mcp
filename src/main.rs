@@ -785,6 +785,11 @@ fn run_serve(project_root_override: Option<std::path::PathBuf>) -> Result<()> {
 
     let project_root = code_graph_mcp::cli::resolve_root_with_override(project_root_override)?;
     let server = code_graph_mcp::mcp::server::McpServer::from_project_root(&project_root)?;
+    // Zombie-primary guard: a primary whose host session goes quiet would
+    // freeze the shared index for everyone (watch events never drained,
+    // backstop never evaluated — a6fa case, 2026-11-05). Bound that window by
+    // demoting to secondary after the idle threshold. See src/mcp/server/idle.rs.
+    server.spawn_idle_demotion_checker();
     let session_start = std::time::Instant::now();
 
     tracing::info!(

@@ -124,6 +124,11 @@ impl McpServer {
         };
         let flag = Arc::clone(&self.indexing.embedding_in_progress);
         let yield_flag = Arc::clone(&self.indexing.embedding_yield);
+        // Shared primary flag: the thread must observe a demotion (idle-demote
+        // checker, idle.rs) and stop writing — otherwise a demoted instance
+        // keeps running as an unguarded writer that bypasses the index lock.
+        // Re-promotion spawns a fresh thread via start_post_index_services.
+        let primary_flag = Arc::clone(&self.is_primary);
         std::thread::spawn(move || {
             // `floor` = unembedded count left after the last drain (the un-embeddable
             // residue). Start at 0 so the first non-empty observation — including nodes
@@ -134,6 +139,11 @@ impl McpServer {
             let mut stall_retries: u32 = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(PERIODIC_BACKFILL_SECS));
+                if !primary_flag.load(Ordering::Acquire) {
+                    // Demoted to secondary (idle-demote): stop — this thread's
+                    // writes would bypass the index lock the new primary holds.
+                    break;
+                }
                 // Open NON-destructively for the read-only count: the destructive
                 // `open_with_vec` revalidates and could WIPE the index on an
                 // INDEX_VERSION skew window (a downgraded sibling binary), and a poller

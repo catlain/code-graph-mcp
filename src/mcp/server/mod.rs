@@ -29,6 +29,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 // no API change.
 mod backfill;
 mod freshness;
+mod idle;
 use freshness::RESULT_REFRESH_TOOLS;
 
 pub const INSTRUCTIONS_QUIET: &str = "code-graph-mcp ready: `code-graph-mcp callgraph X` / `impact X` / `affected <files>` / `refs X` / `show X` / `overview <dir>`; all commands: `code-graph-mcp --help`.";
@@ -467,7 +468,7 @@ pub struct McpServer {
     pub(super) embedding_model: Mutex<Option<EmbeddingModel>>,
     pub(super) project_root: Option<PathBuf>,
     pub(super) indexed: Mutex<bool>,
-    pub(super) watcher: Mutex<Option<WatcherState>>,
+    pub(super) watcher: Arc<Mutex<Option<WatcherState>>>,
     pub(super) last_incremental_check: Mutex<std::time::Instant>,
     pub(super) dir_cache: Mutex<Option<crate::indexer::merkle::DirectoryCache>>,
     /// Writer for sending MCP notifications (progress, logging) to the client.
@@ -488,16 +489,19 @@ pub struct McpServer {
     /// the lock from `ensure_indexed` (throttled by `timing.promotion_retry`)
     /// and flips this on when the previous primary is gone. Read through
     /// [`McpServer::is_primary`].
-    is_primary: AtomicBool,
+    is_primary: Arc<AtomicBool>,
     /// Held lock file handle — on Unix, flock is released when this is dropped.
     /// Behind a mutex because promotion installs it after construction.
-    _index_lock: Mutex<Option<std::fs::File>>,
+    _index_lock: Arc<Mutex<Option<std::fs::File>>>,
     /// Read-write DB handle opened at promotion time. `None` for an instance
     /// that was primary from the start (its `db` is already read-write) and for
     /// a secondary that never won the lock. See [`McpServer::write_db`].
-    promoted_db: Mutex<Option<Database>>,
+    promoted_db: Arc<Mutex<Option<Database>>>,
     /// Last secondary → primary re-acquisition attempt (throttle anchor).
     last_promotion_attempt: Mutex<std::time::Instant>,
+    /// Last MCP request arrival (idle-demotion heartbeat). Updated at the top
+    /// of `handle_message`; read by the idle-demotion checker (see `idle.rs`).
+    last_request_at: Arc<Mutex<std::time::Instant>>,
     /// Freshness/debounce timings (see [`TimingConfig`]).
     pub(super) timing: TimingConfig,
     /// Max files re-indexed per result-set refresh (see
@@ -611,7 +615,7 @@ impl McpServer {
             embedding_model: Mutex::new(embedding_model),
             project_root: Some(project_root.to_path_buf()),
             indexed: Mutex::new(false),
-            watcher: Mutex::new(None),
+            watcher: Arc::new(Mutex::new(None)),
             last_incremental_check: Mutex::new(
                 std::time::Instant::now() - std::time::Duration::from_secs(60),
             ),
@@ -621,10 +625,11 @@ impl McpServer {
             cache: CacheState::new(),
             last_index_stats: Mutex::new(IndexStats::default()),
             metrics: Mutex::new(super::metrics::SessionMetrics::new()),
-            is_primary: AtomicBool::new(is_primary),
-            _index_lock: Mutex::new(index_lock),
-            promoted_db: Mutex::new(None),
+            is_primary: Arc::new(AtomicBool::new(is_primary)),
+            _index_lock: Arc::new(Mutex::new(index_lock)),
+            promoted_db: Arc::new(Mutex::new(None)),
             last_promotion_attempt: Mutex::new(std::time::Instant::now()),
+            last_request_at: Arc::new(Mutex::new(std::time::Instant::now())),
             timing: TimingConfig::default(),
             result_refresh_budget: crate::indexer::resync::resync_budget(),
         })
@@ -761,7 +766,7 @@ impl McpServer {
             embedding_model: Mutex::new(None),
             project_root: None,
             indexed: Mutex::new(false),
-            watcher: Mutex::new(None),
+            watcher: Arc::new(Mutex::new(None)),
             last_incremental_check: Mutex::new(
                 std::time::Instant::now() - std::time::Duration::from_secs(60),
             ),
@@ -771,10 +776,11 @@ impl McpServer {
             cache: CacheState::new(),
             last_index_stats: Mutex::new(IndexStats::default()),
             metrics: Mutex::new(super::metrics::SessionMetrics::new()),
-            is_primary: AtomicBool::new(true),
-            _index_lock: Mutex::new(None),
-            promoted_db: Mutex::new(None),
+            is_primary: Arc::new(AtomicBool::new(true)),
+            _index_lock: Arc::new(Mutex::new(None)),
+            promoted_db: Arc::new(Mutex::new(None)),
             last_promotion_attempt: Mutex::new(std::time::Instant::now()),
+            last_request_at: Arc::new(Mutex::new(std::time::Instant::now())),
             timing: TimingConfig::for_tests(),
             result_refresh_budget: crate::indexer::resync::RESYNC_BUDGET,
         }
@@ -791,7 +797,7 @@ impl McpServer {
             embedding_model: Mutex::new(None),
             project_root: Some(project_root.to_path_buf()),
             indexed: Mutex::new(false),
-            watcher: Mutex::new(None),
+            watcher: Arc::new(Mutex::new(None)),
             last_incremental_check: Mutex::new(
                 std::time::Instant::now() - std::time::Duration::from_secs(60),
             ),
@@ -801,10 +807,11 @@ impl McpServer {
             cache: CacheState::new(),
             last_index_stats: Mutex::new(IndexStats::default()),
             metrics: Mutex::new(super::metrics::SessionMetrics::new()),
-            is_primary: AtomicBool::new(true),
-            _index_lock: Mutex::new(None),
-            promoted_db: Mutex::new(None),
+            is_primary: Arc::new(AtomicBool::new(true)),
+            _index_lock: Arc::new(Mutex::new(None)),
+            promoted_db: Arc::new(Mutex::new(None)),
             last_promotion_attempt: Mutex::new(std::time::Instant::now()),
+            last_request_at: Arc::new(Mutex::new(std::time::Instant::now())),
             timing: TimingConfig::for_tests(),
             result_refresh_budget: crate::indexer::resync::RESYNC_BUDGET,
         }
@@ -1971,6 +1978,10 @@ impl McpServer {
     }
 
     pub fn handle_message(&self, line: &str) -> Result<Option<String>> {
+        // Idle-demotion heartbeat: any inbound request (even a notification)
+        // proves the host session is alive, keeping this instance's primary
+        // claim meaningful. See `idle.rs`.
+        *lock_or_recover(&self.last_request_at, "last_request_at") = std::time::Instant::now();
         let req: JsonRpcRequest = match serde_json::from_str(line) {
             Ok(req) => req,
             // Deserialization failed. Fall back to a loose re-parse so we can tell
@@ -6512,6 +6523,78 @@ app.post('/api/login', handleLogin);
             indexed,
             "promotion must run the owed incremental — and the read-only `db` handle \
              must see the promoted write handle's commits"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // D1/D2 (idle demotion): a primary whose host session goes quiet must
+    // release the lock when the idle checker demotes it, so the next live
+    // instance can promote — the mirror of the promote test above.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn idle_demoted_primary_releases_lock_for_next_instance() {
+        let project = TempDir::new().unwrap();
+        std::fs::write(project.path().join("alpha.rs"), "fn alpha_fn() {}\n").unwrap();
+
+        // A: primary from start (holds the flock via its own _index_lock).
+        let a = McpServer::from_project_root(project.path()).unwrap();
+        assert!(a.is_primary(), "precondition: fresh project must be primary");
+        std::fs::write(project.path().join("beta.rs"), "fn beta_fn() {}\n").unwrap();
+
+        // B: same project from a second handle — must stay secondary while A
+        // holds the lock.
+        let mut b = McpServer::from_project_root(project.path()).unwrap();
+        assert!(!b.is_primary(), "precondition: held lock must force secondary");
+        b.timing.promotion_retry = std::time::Duration::ZERO;
+
+        // A demotes — exactly what the idle checker thread does after the
+        // threshold elapses with no requests.
+        idle::demote_primary(
+            &a.is_primary,
+            &a.watcher,
+            &a.promoted_db,
+            &a._index_lock,
+            1800,
+        );
+        assert!(!a.is_primary(), "demotion must flip the flag");
+
+        // B's next ensure_indexed must now promote (bounded poll — the
+        // contract is eventual, same reasoning as the promote test above).
+        let mut promoted = false;
+        for _ in 0..40 {
+            *lock_or_recover(&b.last_promotion_attempt, "last_promotion_attempt") =
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(7200))
+                    .unwrap();
+            b.ensure_indexed().unwrap();
+            if b.is_primary() {
+                promoted = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            promoted,
+            "after demotion the freed lock must let the live instance promote"
+        );
+
+        // And B must actually own the write path now (beta_fn indexed).
+        let mut indexed = false;
+        for _ in 0..40 {
+            b.ensure_indexed().unwrap();
+            indexed = !crate::storage::queries::get_node_ids_by_name(b.db().conn(), "beta_fn")
+                .unwrap()
+                .is_empty();
+            if indexed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            indexed,
+            "promoted B must run the owed incremental — A's demotion must not \
+             leave the index frozen"
         );
     }
 
