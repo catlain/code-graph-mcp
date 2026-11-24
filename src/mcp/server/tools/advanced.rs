@@ -15,332 +15,12 @@ use super::callgraph::attach_truncation_flags;
 use crate::domain::default_dead_code_ignores;
 
 impl McpServer {
-    pub(in crate::mcp::server) fn tool_trace_http_chain(
-        &self,
-        args: &serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        // Empty/whitespace-only acts like missing — otherwise the substring
-        // route match treats "" as a wildcard and returns "no routes found"
-        // when the project has no routes, which is indistinguishable from a
-        // misspelled route.
-        let route_path_raw = args["route_path"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| anyhow!("route_path is required (e.g. 'GET /api/users')"))?;
-        let depth = arg_clamped(args, "depth", "find_http_route", 3)? as i32;
-        let include_middleware = arg_bool(args, "include_middleware", true)?;
-        // Same default as `get_call_graph`'s symbol arm. This is the surviving
-        // sibling of the `min_confidence` defect described just below: another
-        // parameter the schema advertises that the route arm never read.
-        let include_tests = arg_bool(args, "include_tests", false)?;
-        // Confidence floor (default 'inferred'): hide the ambiguous by-name fan-out
-        // from both the call chain and the downstream list, matching get_call_graph.
-        // route_path mode of get_call_graph reaches here, where min_confidence was
-        // advertised on the schema but previously dropped (this handler ran rank-0
-        // show-all). Validated at entry (enum-validate-at-entry) so a bad value
-        // errors before any index work.
-        let min_conf_tier =
-            crate::domain::parse_min_confidence(args["min_confidence"].as_str(), "min_confidence")?
-                .unwrap_or(crate::domain::DEFAULT_RISK_CONF_FLOOR);
-        let min_conf_rank = crate::domain::confidence_rank(min_conf_tier);
-
-        if !should_skip_indexing(args)? {
-            self.ensure_indexed()?;
-        }
-
-        let (method_filter, route_path) = parse_route_input(route_path_raw);
-
-        use crate::domain::{REL_CALLS, REL_ROUTES_TO};
-        let mut rows = queries::find_routes_by_path(self.db.conn(), route_path, REL_ROUTES_TO)?;
-        filter_routes_by_method(&mut rows, &method_filter);
-
-        // Batch-fetch downstream calls for all handlers in one query
-        let downstream_map = if include_middleware {
-            let node_ids: Vec<i64> = rows.iter().map(|rm| rm.node_id).collect();
-            queries::get_edge_target_names_batch(
-                self.db.conn(),
-                &node_ids,
-                REL_CALLS,
-                min_conf_rank,
-            )?
-        } else {
-            std::collections::HashMap::new()
-        };
-
-        // One traversal per DISTINCT handler, not per route row — the CLI twin
-        // (`cli/commands/trace.rs`) does the same, for the same reason.
-        // `find_routes_by_path` returns one row per route EDGE, so a handler
-        // registered on two matching paths appears twice, and the traversal is
-        // keyed by exactly `handler_name` + `file_path`, so the repeat run was
-        // byte-identical. The wasted work was the smaller half: adding
-        // `suppressed_ambiguous` once per ROW made `ambiguous_edges_hidden`
-        // report the same hidden edges once per route (SURF-07, audit
-        // 2026-09-05).
-        let mut chains: std::collections::HashMap<
-            (&str, &str),
-            crate::graph::query::CallGraphResult,
-        > = std::collections::HashMap::new();
-        let mut ambiguous_hidden: usize = 0;
-        for rm in &rows {
-            let key = (rm.handler_name.as_str(), rm.file_path.as_str());
-            if chains.contains_key(&key) {
-                continue;
-            }
-            let chain = crate::graph::query::get_call_graph_filtered(
-                self.db.conn(),
-                &rm.handler_name,
-                "callees",
-                depth,
-                Some(&rm.file_path),
-                min_conf_rank,
-            )?;
-            ambiguous_hidden += chain.suppressed_ambiguous;
-            chains.insert(key, chain);
-        }
-
-        let mut handlers: Vec<serde_json::Value> = Vec::new();
-        for rm in &rows {
-            let mut handler = json!({
-                "node_id": rm.node_id,
-                "metadata": rm.metadata,
-                "handler_name": rm.handler_name,
-                "handler_type": rm.handler_type,
-                "file_path": rm.file_path,
-                "start_line": rm.start_line,
-                "end_line": rm.end_line,
-            });
-
-            apply_inline_handler_metadata(&mut handler, rm.metadata.as_deref());
-
-            if include_middleware {
-                let downstream = downstream_map.get(&rm.node_id).cloned().unwrap_or_default();
-                handler["downstream_calls"] = json!(downstream);
-            }
-
-            // Recursive call chain via call graph — traversed once above, per
-            // distinct handler; every row's key is present.
-            let chain = chains
-                .get(&(rm.handler_name.as_str(), rm.file_path.as_str()))
-                .expect("every route row's handler was traversed above");
-            let chain_nodes: Vec<serde_json::Value> = chain
-                .nodes
-                .iter()
-                .filter(|n| n.depth > 0) // exclude root (the handler itself)
-                // `is_test_node`, the canonical predicate — the AST `is_test` flag
-                // OR the name/path heuristic. This read the heuristic ALONE, so an
-                // inline `#[cfg(test)]` helper with a descriptive name (the exact
-                // case `CallGraphNode::is_test` was added to catch, per its own
-                // field doc) appeared in a route's PRODUCTION call chain. CLI
-                // `trace` has used `is_test_node` since v0.91.0; this was the
-                // unmigrated sibling (2026-08-16 audit §四).
-                //
-                // `include_tests` likewise: the flag is already declared on
-                // `get_call_graph`'s schema and already parsed by its symbol arm,
-                // and the whole `args` object reaches here — the route arm simply
-                // never read it, so the escape hatch the schema advertises did
-                // nothing in route mode.
-                .filter(|n| {
-                    include_tests || !crate::domain::is_test_node(n.is_test, &n.name, &n.file_path)
-                })
-                .map(|n| {
-                    json!({
-                        "node_id": n.node_id,
-                        "name": n.name,
-                        "type": n.node_type,
-                        "file_path": n.file_path,
-                        "depth": n.depth,
-                    })
-                })
-                .collect();
-            handler["call_chain"] = json!(chain_nodes);
-            if chain.limit_hit || chain.depth_capped {
-                handler["call_chain_truncated"] = json!(true);
-            }
-
-            handlers.push(handler);
-        }
-
-        let mut result = json!({
-            "route": route_path,
-            "handlers": handlers,
-        });
-        if handlers.is_empty() {
-            result["message"] = json!("No matching routes found. This may mean: (1) the project has no HTTP routes, (2) the route pattern didn't match, or (3) routes use a framework not yet supported. Try a broader pattern or use semantic_code_search to find route handlers.");
-        }
-        // Disclose the ambiguous by-name fan-out folded out of the chain/downstream
-        // so the agent knows the trace may be wider and can re-query with
-        // min_confidence:"ambiguous". Explicitly attached (not a struct field).
-        if ambiguous_hidden > 0 {
-            result["ambiguous_edges_hidden"] = json!(ambiguous_hidden);
-        }
-
-        // Compress if result exceeds token threshold
-        let tokens = crate::sandbox::compressor::estimate_json_tokens(&result);
-        if tokens > COMPRESSION_TOKEN_THRESHOLD {
-            let compressed_handlers: Vec<serde_json::Value> = handlers
-                .iter()
-                .map(|h| {
-                    json!({
-                        "node_id": h["node_id"],
-                        "handler_name": h["handler_name"],
-                        "file_path": h["file_path"],
-                        "start_line": h["start_line"],
-                        "end_line": h["end_line"],
-                        "chain_count": h["call_chain"].as_array().map_or(0, |a| a.len()),
-                    })
-                })
-                .collect();
-            let mut compressed = json!({
-                "mode": "compressed_http_chain",
-                "message": "HTTP chain exceeded token limit. Use get_ast_node(node_id) or get_call_graph(symbol_name) to expand.",
-                "route": route_path,
-                "results": compressed_handlers,
-            });
-            if ambiguous_hidden > 0 {
-                compressed["ambiguous_edges_hidden"] = json!(ambiguous_hidden);
-            }
-            return Ok(compressed);
-        }
-
-        // Discourage attach_truncation_flags compile-warn for unused import in
-        // case future edits drop the call_graph fanout above.
-        let _ = attach_truncation_flags;
-
-        Ok(result)
-    }
-
-    pub(in crate::mcp::server) fn tool_dependency_graph(
-        &self,
-        args: &serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        // Validate required + enum args at tool entry, before any index/freshness
-        // work, so a missing file_path or bogus direction errors cleanly instead of
-        // after ensure_indexed ran. feedback-enum-validate-at-entry.
-        // Separator-normalized at entry (see `super::normalize_path_arg`) so the
-        // freshness target and the `get_nodes_by_file_path` key below match.
-        let file_path_owned = args["file_path"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(|p| super::normalize_path_arg(p, self.project_root.as_deref()))
-            .ok_or_else(|| anyhow!("file_path is required (relative to project root)"))?;
-        let file_path = file_path_owned.as_str();
-        let direction_raw = args
-            .get("direction")
-            .and_then(|v| v.as_str())
-            .unwrap_or("both");
-        let direction = crate::domain::normalize_dep_direction(direction_raw).ok_or_else(|| {
-            anyhow!(
-                "direction must be one of: outgoing, incoming, both (got '{}')",
-                direction_raw
-            )
-        })?;
-
-        // Bound before the indexing side effects below, for the reason spelled
-        // out in `tool_get_ast_node`: a type rejection must not cost a full index
-        // pass first (pre-tag review P3-2).
-        let depth = arg_clamped(args, "depth", "dependency_graph", 2)? as i32;
-        let compact = arg_bool(args, "compact", false)?;
-
-        if !should_skip_indexing(args)? {
-            self.ensure_indexed()?;
-            // Edit-aware: file_path is required for this tool — post-edit
-            // staleness is the canonical failure mode here.
-            self.ensure_file_fresh_opt(Some(file_path))?;
-        }
-
-        // Check if file exists in index
-        let file_nodes = queries::get_nodes_by_file_path(self.db.conn(), file_path)?;
-        if file_nodes.is_empty() {
-            let hint = if file_path.ends_with('/') || !file_path.contains('.') {
-                // Looks like a directory — suggest using module_overview instead
-                let dir = if file_path.ends_with('/') {
-                    file_path.to_string()
-                } else {
-                    format!("{}/", file_path)
-                };
-                format!(
-                    "Path '{}' looks like a directory. Use module_overview(path=\"{}\") for directory-level analysis, or specify an exact file (e.g., '{}mod.rs')",
-                    file_path, file_path, dir
-                )
-            } else {
-                format!(
-                    "File '{}' not found in index. Check path is relative to project root.",
-                    file_path
-                )
-            };
-            return Ok(json!({
-                "file": file_path,
-                "depends_on": [],
-                "depended_by": [],
-                "warning": hint,
-                "summary": format!("File '{}' not found in index", file_path)
-            }));
-        }
-
-        let deps = queries::get_import_tree(self.db.conn(), file_path, direction, depth)?;
-
-        // Filter out cross-language false edges (e.g. Rust file "calling" a JS function
-        // due to name-based resolution matching common names like `update`, `read`, etc.)
-        // Also drop the synthetic `<external>` bucket — it's a container for unresolved
-        // imports, not a real file dependency.
-        let is_compatible_lang =
-            |dep_path: &str| crate::utils::config::is_compatible_lang(file_path, dep_path);
-
-        let outgoing: Vec<serde_json::Value> = deps
-            .iter()
-            .filter(|d| d.direction == "outgoing")
-            .filter(|d| is_compatible_lang(&d.file_path))
-            .map(|d| {
-                let mut obj = json!({
-                    "file": d.file_path,
-                    "depth": d.depth,
-                });
-                // Only show symbols for direct dependencies (depth 1);
-                // deeper entries have 0 direct edges from root which is misleading
-                // Skip symbols in compact mode to save tokens
-                if !compact && d.depth == 1 {
-                    obj["symbols"] = json!(d.symbol_count);
-                }
-                obj
-            })
-            .collect();
-
-        let incoming: Vec<serde_json::Value> = deps
-            .iter()
-            .filter(|d| d.direction == "incoming")
-            .filter(|d| is_compatible_lang(&d.file_path))
-            .map(|d| {
-                let mut obj = json!({
-                    "file": d.file_path,
-                    "depth": d.depth,
-                });
-                if !compact && d.depth == 1 {
-                    obj["symbols"] = json!(d.symbol_count);
-                }
-                obj
-            })
-            .collect();
-
-        Ok(json!({
-            "file": file_path,
-            "depends_on": outgoing,
-            "depended_by": incoming,
-            "summary": format!("{} depends on {} file{}, {} file{} depend{} on it",
-                file_path,
-                outgoing.len(), if outgoing.len() == 1 { "" } else { "s" },
-                incoming.len(), if incoming.len() == 1 { "" } else { "s" },
-                if incoming.len() == 1 { "s" } else { "" })
-        }))
-    }
-
     pub(in crate::mcp::server) fn tool_find_similar_code(
         &self,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value> {
         self.try_lazy_load_model();
-        if !should_skip_indexing(args)? {
-            self.ensure_indexed()?;
-        }
+        // (2.1) freshness gate moved to dispatch_tool.
 
         // Accept node_id directly, or resolve from symbol_name. Treat empty
         // symbol_name as absent — without this, the error message echoes
@@ -500,6 +180,322 @@ impl McpServer {
         Ok(out)
     }
 
+}
+
+impl QueryCtx {
+    pub(in crate::mcp::server) fn tool_trace_http_chain(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        // Empty/whitespace-only acts like missing — otherwise the substring
+        // route match treats "" as a wildcard and returns "no routes found"
+        // when the project has no routes, which is indistinguishable from a
+        // misspelled route.
+        let route_path_raw = args["route_path"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow!("route_path is required (e.g. 'GET /api/users')"))?;
+        let depth = arg_clamped(args, "depth", "find_http_route", 3)? as i32;
+        let include_middleware = arg_bool(args, "include_middleware", true)?;
+        // Same default as `get_call_graph`'s symbol arm. This is the surviving
+        // sibling of the `min_confidence` defect described just below: another
+        // parameter the schema advertises that the route arm never read.
+        let include_tests = arg_bool(args, "include_tests", false)?;
+        // Confidence floor (default 'inferred'): hide the ambiguous by-name fan-out
+        // from both the call chain and the downstream list, matching get_call_graph.
+        // route_path mode of get_call_graph reaches here, where min_confidence was
+        // advertised on the schema but previously dropped (this handler ran rank-0
+        // show-all). Validated at entry (enum-validate-at-entry) so a bad value
+        // errors before any index work.
+        let min_conf_tier =
+            crate::domain::parse_min_confidence(args["min_confidence"].as_str(), "min_confidence")?
+                .unwrap_or(crate::domain::DEFAULT_RISK_CONF_FLOOR);
+        let min_conf_rank = crate::domain::confidence_rank(min_conf_tier);
+
+        // (2.1) freshness gate moved to dispatch_tool.
+
+        let (method_filter, route_path) = parse_route_input(route_path_raw);
+
+        use crate::domain::{REL_CALLS, REL_ROUTES_TO};
+        let mut rows = queries::find_routes_by_path(self.conn(), route_path, REL_ROUTES_TO)?;
+        filter_routes_by_method(&mut rows, &method_filter);
+
+        // Batch-fetch downstream calls for all handlers in one query
+        let downstream_map = if include_middleware {
+            let node_ids: Vec<i64> = rows.iter().map(|rm| rm.node_id).collect();
+            queries::get_edge_target_names_batch(
+                self.conn(),
+                &node_ids,
+                REL_CALLS,
+                min_conf_rank,
+            )?
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        // One traversal per DISTINCT handler, not per route row — the CLI twin
+        // (`cli/commands/trace.rs`) does the same, for the same reason.
+        // `find_routes_by_path` returns one row per route EDGE, so a handler
+        // registered on two matching paths appears twice, and the traversal is
+        // keyed by exactly `handler_name` + `file_path`, so the repeat run was
+        // byte-identical. The wasted work was the smaller half: adding
+        // `suppressed_ambiguous` once per ROW made `ambiguous_edges_hidden`
+        // report the same hidden edges once per route (SURF-07, audit
+        // 2026-09-05).
+        let mut chains: std::collections::HashMap<
+            (&str, &str),
+            crate::graph::query::CallGraphResult,
+        > = std::collections::HashMap::new();
+        let mut ambiguous_hidden: usize = 0;
+        for rm in &rows {
+            let key = (rm.handler_name.as_str(), rm.file_path.as_str());
+            if chains.contains_key(&key) {
+                continue;
+            }
+            let chain = crate::graph::query::get_call_graph_filtered(
+                self.conn(),
+                &rm.handler_name,
+                "callees",
+                depth,
+                Some(&rm.file_path),
+                min_conf_rank,
+            )?;
+            ambiguous_hidden += chain.suppressed_ambiguous;
+            chains.insert(key, chain);
+        }
+
+        let mut handlers: Vec<serde_json::Value> = Vec::new();
+        for rm in &rows {
+            let mut handler = json!({
+                "node_id": rm.node_id,
+                "metadata": rm.metadata,
+                "handler_name": rm.handler_name,
+                "handler_type": rm.handler_type,
+                "file_path": rm.file_path,
+                "start_line": rm.start_line,
+                "end_line": rm.end_line,
+            });
+
+            apply_inline_handler_metadata(&mut handler, rm.metadata.as_deref());
+
+            if include_middleware {
+                let downstream = downstream_map.get(&rm.node_id).cloned().unwrap_or_default();
+                handler["downstream_calls"] = json!(downstream);
+            }
+
+            // Recursive call chain via call graph — traversed once above, per
+            // distinct handler; every row's key is present.
+            let chain = chains
+                .get(&(rm.handler_name.as_str(), rm.file_path.as_str()))
+                .expect("every route row's handler was traversed above");
+            let chain_nodes: Vec<serde_json::Value> = chain
+                .nodes
+                .iter()
+                .filter(|n| n.depth > 0) // exclude root (the handler itself)
+                // `is_test_node`, the canonical predicate — the AST `is_test` flag
+                // OR the name/path heuristic. This read the heuristic ALONE, so an
+                // inline `#[cfg(test)]` helper with a descriptive name (the exact
+                // case `CallGraphNode::is_test` was added to catch, per its own
+                // field doc) appeared in a route's PRODUCTION call chain. CLI
+                // `trace` has used `is_test_node` since v0.91.0; this was the
+                // unmigrated sibling (2026-08-16 audit §四).
+                //
+                // `include_tests` likewise: the flag is already declared on
+                // `get_call_graph`'s schema and already parsed by its symbol arm,
+                // and the whole `args` object reaches here — the route arm simply
+                // never read it, so the escape hatch the schema advertises did
+                // nothing in route mode.
+                .filter(|n| {
+                    include_tests || !crate::domain::is_test_node(n.is_test, &n.name, &n.file_path)
+                })
+                .map(|n| {
+                    json!({
+                        "node_id": n.node_id,
+                        "name": n.name,
+                        "type": n.node_type,
+                        "file_path": n.file_path,
+                        "depth": n.depth,
+                    })
+                })
+                .collect();
+            handler["call_chain"] = json!(chain_nodes);
+            if chain.limit_hit || chain.depth_capped {
+                handler["call_chain_truncated"] = json!(true);
+            }
+
+            handlers.push(handler);
+        }
+
+        let mut result = json!({
+            "route": route_path,
+            "handlers": handlers,
+        });
+        if handlers.is_empty() {
+            result["message"] = json!("No matching routes found. This may mean: (1) the project has no HTTP routes, (2) the route pattern didn't match, or (3) routes use a framework not yet supported. Try a broader pattern or use semantic_code_search to find route handlers.");
+        }
+        // Disclose the ambiguous by-name fan-out folded out of the chain/downstream
+        // so the agent knows the trace may be wider and can re-query with
+        // min_confidence:"ambiguous". Explicitly attached (not a struct field).
+        if ambiguous_hidden > 0 {
+            result["ambiguous_edges_hidden"] = json!(ambiguous_hidden);
+        }
+
+        // Compress if result exceeds token threshold
+        let tokens = crate::sandbox::compressor::estimate_json_tokens(&result);
+        if tokens > COMPRESSION_TOKEN_THRESHOLD {
+            let compressed_handlers: Vec<serde_json::Value> = handlers
+                .iter()
+                .map(|h| {
+                    json!({
+                        "node_id": h["node_id"],
+                        "handler_name": h["handler_name"],
+                        "file_path": h["file_path"],
+                        "start_line": h["start_line"],
+                        "end_line": h["end_line"],
+                        "chain_count": h["call_chain"].as_array().map_or(0, |a| a.len()),
+                    })
+                })
+                .collect();
+            let mut compressed = json!({
+                "mode": "compressed_http_chain",
+                "message": "HTTP chain exceeded token limit. Use get_ast_node(node_id) or get_call_graph(symbol_name) to expand.",
+                "route": route_path,
+                "results": compressed_handlers,
+            });
+            if ambiguous_hidden > 0 {
+                compressed["ambiguous_edges_hidden"] = json!(ambiguous_hidden);
+            }
+            return Ok(compressed);
+        }
+
+        // Discourage attach_truncation_flags compile-warn for unused import in
+        // case future edits drop the call_graph fanout above.
+        let _ = attach_truncation_flags;
+
+        Ok(result)
+    }
+    pub(in crate::mcp::server) fn tool_dependency_graph(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        // Validate required + enum args at tool entry, before any index/freshness
+        // work, so a missing file_path or bogus direction errors cleanly instead of
+        // after ensure_indexed ran. feedback-enum-validate-at-entry.
+        // Separator-normalized at entry (see `super::normalize_path_arg`) so the
+        // freshness target and the `get_nodes_by_file_path` key below match.
+        let file_path_owned = args["file_path"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| super::normalize_path_arg(p, self.project_root.as_deref()))
+            .ok_or_else(|| anyhow!("file_path is required (relative to project root)"))?;
+        let file_path = file_path_owned.as_str();
+        let direction_raw = args
+            .get("direction")
+            .and_then(|v| v.as_str())
+            .unwrap_or("both");
+        let direction = crate::domain::normalize_dep_direction(direction_raw).ok_or_else(|| {
+            anyhow!(
+                "direction must be one of: outgoing, incoming, both (got '{}')",
+                direction_raw
+            )
+        })?;
+
+        // Bound before the indexing side effects below, for the reason spelled
+        // out in `tool_get_ast_node`: a type rejection must not cost a full index
+        // pass first (pre-tag review P3-2).
+        let depth = arg_clamped(args, "depth", "dependency_graph", 2)? as i32;
+        let compact = arg_bool(args, "compact", false)?;
+
+        // (2.1) ensure_indexed moved to dispatch_tool; (2.2) the edit-aware
+        // single-file refresh moved there too (file_path is required here —
+        // post-edit staleness is the canonical failure mode; the CLI twin
+        // keeps its own refresh).
+
+        // Check if file exists in index
+        let file_nodes = queries::get_nodes_by_file_path(self.conn(), file_path)?;
+        if file_nodes.is_empty() {
+            let hint = if file_path.ends_with('/') || !file_path.contains('.') {
+                // Looks like a directory — suggest using module_overview instead
+                let dir = if file_path.ends_with('/') {
+                    file_path.to_string()
+                } else {
+                    format!("{}/", file_path)
+                };
+                format!(
+                    "Path '{}' looks like a directory. Use module_overview(path=\"{}\") for directory-level analysis, or specify an exact file (e.g., '{}mod.rs')",
+                    file_path, file_path, dir
+                )
+            } else {
+                format!(
+                    "File '{}' not found in index. Check path is relative to project root.",
+                    file_path
+                )
+            };
+            return Ok(json!({
+                "file": file_path,
+                "depends_on": [],
+                "depended_by": [],
+                "warning": hint,
+                "summary": format!("File '{}' not found in index", file_path)
+            }));
+        }
+
+        let deps = queries::get_import_tree(self.conn(), file_path, direction, depth)?;
+
+        // Filter out cross-language false edges (e.g. Rust file "calling" a JS function
+        // due to name-based resolution matching common names like `update`, `read`, etc.)
+        // Also drop the synthetic `<external>` bucket — it's a container for unresolved
+        // imports, not a real file dependency.
+        let is_compatible_lang =
+            |dep_path: &str| crate::utils::config::is_compatible_lang(file_path, dep_path);
+
+        let outgoing: Vec<serde_json::Value> = deps
+            .iter()
+            .filter(|d| d.direction == "outgoing")
+            .filter(|d| is_compatible_lang(&d.file_path))
+            .map(|d| {
+                let mut obj = json!({
+                    "file": d.file_path,
+                    "depth": d.depth,
+                });
+                // Only show symbols for direct dependencies (depth 1);
+                // deeper entries have 0 direct edges from root which is misleading
+                // Skip symbols in compact mode to save tokens
+                if !compact && d.depth == 1 {
+                    obj["symbols"] = json!(d.symbol_count);
+                }
+                obj
+            })
+            .collect();
+
+        let incoming: Vec<serde_json::Value> = deps
+            .iter()
+            .filter(|d| d.direction == "incoming")
+            .filter(|d| is_compatible_lang(&d.file_path))
+            .map(|d| {
+                let mut obj = json!({
+                    "file": d.file_path,
+                    "depth": d.depth,
+                });
+                if !compact && d.depth == 1 {
+                    obj["symbols"] = json!(d.symbol_count);
+                }
+                obj
+            })
+            .collect();
+
+        Ok(json!({
+            "file": file_path,
+            "depends_on": outgoing,
+            "depended_by": incoming,
+            "summary": format!("{} depends on {} file{}, {} file{} depend{} on it",
+                file_path,
+                outgoing.len(), if outgoing.len() == 1 { "" } else { "s" },
+                incoming.len(), if incoming.len() == 1 { "" } else { "s" },
+                if incoming.len() == 1 { "s" } else { "" })
+        }))
+    }
+
     pub(in crate::mcp::server) fn tool_find_dead_code(
         &self,
         args: &serde_json::Value,
@@ -546,17 +542,13 @@ impl McpServer {
             _ => (default_dead_code_ignores(), true),
         };
 
-        if !should_skip_indexing(args)? {
-            self.ensure_indexed()?;
-            // Edit-aware: this tool emits start_line/end_line, and it was the
-            // ONE path-taking tool without the query-time refresh — post-Edit
-            // dead-code line numbers went stale where every sibling resynced
-            // (audit 2026-08-02 MED-6; its CLI twin already refreshes).
-            self.ensure_file_fresh_opt(path)?;
-        }
+        // (2.1) ensure_indexed moved to dispatch_tool; (2.2) the edit-aware
+        // single-file refresh moved there too (MED-6 rationale stands: this
+        // tool emits start_line/end_line, post-Edit line numbers must not go
+        // stale; the CLI twin keeps its own refresh).
 
         let report = crate::storage::queries::dead_code_report(
-            self.db.conn(),
+            self.conn(),
             path,
             node_type,
             include_tests,
@@ -576,7 +568,7 @@ impl McpServer {
             // names nothing in the index"), because a `warning` key inside an
             // otherwise-clean report is exactly what gets skimmed past.
             if let Some(prefix) =
-                crate::storage::queries::unindexed_path_prefix(self.db.conn(), path)
+                crate::storage::queries::unindexed_path_prefix(self.conn(), path)
             {
                 return Err(anyhow!(
                     "No indexed files under path '{}' — this is zero coverage, not a clean result. \

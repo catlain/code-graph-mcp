@@ -84,10 +84,7 @@ impl McpServer {
         // Lazy model loading: pick up model if downloaded in background
         self.try_lazy_load_model();
 
-        // Ensure index is up to date (unless caller requested read-only mode)
-        if !should_skip_indexing(args)? {
-            self.ensure_indexed()?;
-        }
+        // (daemon-query-actorization 2.1) freshness gate moved to dispatch_tool.
 
         // vec0 KNN can't pre-filter on joined `nodes` columns, so language/node_type
         // filtering happens after the fetch (Phase 1 below). Widen the candidate pool

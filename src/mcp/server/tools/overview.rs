@@ -10,7 +10,7 @@ const MAX_ACTIVE: usize = 30;
 /// the rest).
 const MAX_INACTIVE_NAMES: usize = 8;
 
-impl McpServer {
+impl QueryCtx {
     pub(in crate::mcp::server) fn tool_module_overview(
         &self,
         args: &serde_json::Value,
@@ -48,9 +48,7 @@ impl McpServer {
             _ => Some(arg_clamped(args, "max_tokens", "module_overview", 0)? as usize),
         };
 
-        if !should_skip_indexing(args)? {
-            self.ensure_indexed()?;
-        }
+        // (2.1) freshness gate moved to dispatch_tool.
 
         // Separator-normalize BEFORE the escape checks and the prefix match: the
         // index stores `/`, so a Windows caller's `src\parser` must become
@@ -106,14 +104,10 @@ impl McpServer {
         let path = raw_path.strip_prefix("./").unwrap_or(raw_path);
         let path = if path == "." { "" } else { path };
 
-        // Edit-aware refresh: when `path` names a single file (not a directory)
-        // and the agent just edited it, sync-reindex before answering. Cache
-        // invalidation inside `ensure_file_fresh_opt` evicts the stale overview
-        // for this exact file path so the cached-result branch above doesn't
-        // serve a pre-edit answer on the next call.
-        if !should_skip_indexing(args)? {
-            self.ensure_file_fresh_opt(Some(path))?;
-        }
+        // (2.2) the edit-aware single-file refresh moved to dispatch_tool
+        // (QueryCtx handlers cannot reach the write path); its cache
+        // invalidation still evicts the stale overview for this path before
+        // the cached-result branch below can serve a pre-edit answer.
 
         // Return cached result if fresh (< 60s), evict if expired.
         //
@@ -267,7 +261,7 @@ impl McpServer {
         max_active: usize,
         max_inactive_names: usize,
     ) -> Result<serde_json::Value> {
-        let exports = queries::get_module_exports(self.db.conn(), path)?;
+        let exports = queries::get_module_exports(self.conn(), path)?;
         // Symbols the per-file export rule withheld. `summary` says "N active
         // + M inactive exports", which a caller reads as the file's whole
         // symbol census — for an ESM file it is only its public half, and
@@ -279,7 +273,7 @@ impl McpServer {
         // `not_exported_unavailable` below, matching the
         // `dependencies_unavailable` / `dead_code_unavailable` convention,
         // because "count failed" is not "nothing hidden".
-        let not_exported = queries::count_export_filtered_out(self.db.conn(), path);
+        let not_exported = queries::count_export_filtered_out(self.conn(), path);
 
         // Filter out test functions — they add noise to module overviews
         let exports: Vec<_> = exports

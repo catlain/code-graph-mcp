@@ -11,14 +11,12 @@
 use super::super::*;
 use crate::search::ast_query::{run as run_ast_search, AstSearchParams};
 
-impl McpServer {
+impl QueryCtx {
     pub(in crate::mcp::server) fn tool_ast_search(
         &self,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value> {
-        if !should_skip_indexing(args)? {
-            self.ensure_indexed()?;
-        }
+        // (2.1) freshness gate moved to dispatch_tool.
 
         let query = args["query"]
             .as_str()
@@ -62,7 +60,7 @@ impl McpServer {
         }
 
         let outcome = run_ast_search(
-            self.db.conn(),
+            self.conn(),
             &AstSearchParams {
                 query,
                 type_filter,
@@ -144,7 +142,7 @@ impl McpServer {
                         .as_ref()
                         .map(|v| v.iter().map(|s| s.as_str()).collect());
                     let retry = queries::get_nodes_with_files_by_filters(
-                        self.db.conn(),
+                        self.conn(),
                         type_refs.as_deref(),
                         Some(&inner),
                         params_filter,
@@ -240,6 +238,8 @@ mod tests {
         let project = drown_project();
         let server = indexed_server(&project);
         let out = server
+            .query_ctx()
+            .unwrap()
             .tool_ast_search(&json!({
                 "query": "node",
                 "type": "struct",
@@ -266,6 +266,8 @@ mod tests {
         let project = drown_project();
         let server = indexed_server(&project);
         let out = server
+            .query_ctx()
+            .unwrap()
             .tool_ast_search(&json!({"query": "node", "type": "struct", "skip_indexing": true}))
             .unwrap();
         assert_eq!(out["count"], 8, "all 8 Node* structs must come back: {out}");

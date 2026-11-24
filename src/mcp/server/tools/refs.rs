@@ -58,8 +58,8 @@ impl McpServer {
         let min_confidence: Option<&'static str> =
             crate::domain::parse_min_confidence(args["min_confidence"].as_str(), "min_confidence")?;
 
+        // (2.1) ensure_indexed moved to dispatch_tool; file freshness stays here.
         if !should_skip_indexing(args)? {
-            self.ensure_indexed()?;
             self.ensure_file_fresh_opt(file_path)?;
         }
 

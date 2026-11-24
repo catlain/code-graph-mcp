@@ -150,8 +150,8 @@ impl McpServer {
             }
         };
 
+        // (2.1) ensure_indexed moved to dispatch_tool; file freshness stays here.
         if !should_skip_indexing(args)? {
-            self.ensure_indexed()?;
             self.ensure_file_fresh_opt(file_path_arg.as_deref())?;
         }
 

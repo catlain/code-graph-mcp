@@ -4,6 +4,9 @@
 // stays `pub(super)`.
 pub(crate) mod helpers;
 mod tools;
+mod query_ctx;
+
+pub(crate) use query_ctx::{QueryCtx, StaleSignal};
 
 use helpers::*;
 
@@ -427,7 +430,7 @@ impl IndexingState {
 }
 
 /// Cached query results with TTL-based invalidation.
-pub(super) struct CacheState {
+pub(crate) struct CacheState {
     /// Cached project_map result: (timestamp, json_value). Invalidated on re-index.
     pub(super) cached_project_map: Mutex<Option<(std::time::Instant, serde_json::Value)>>,
     /// Cached module_overview results: path -> (timestamp, json_value). Invalidated on re-index.
@@ -477,7 +480,9 @@ pub struct McpServer {
     /// Background indexing state (startup indexing lifecycle + embedding flag).
     pub(super) indexing: IndexingState,
     /// Cached query results (project_map, module_overviews) with TTL invalidation.
-    pub(super) cache: CacheState,
+    pub(super) cache: std::sync::Arc<CacheState>,
+    /// Freshness signal read-side contexts share (armed by the 2.3 writer).
+    pub(super) stale: std::sync::Arc<StaleSignal>,
     /// Last indexing stats (skipped files, truncations) for observability.
     pub(super) last_index_stats: Mutex<IndexStats>,
     /// Aggregated session metrics, flushed to .code-graph/usage.jsonl at shutdown.
@@ -622,7 +627,8 @@ impl McpServer {
             dir_cache: Mutex::new(None),
             notify_writer: Mutex::new(None),
             indexing: IndexingState::new(),
-            cache: CacheState::new(),
+            cache: std::sync::Arc::new(CacheState::new()),
+            stale: std::sync::Arc::new(StaleSignal::new()),
             last_index_stats: Mutex::new(IndexStats::default()),
             metrics: Mutex::new(super::metrics::SessionMetrics::new()),
             is_primary: Arc::new(AtomicBool::new(is_primary)),
@@ -773,7 +779,8 @@ impl McpServer {
             dir_cache: Mutex::new(None),
             notify_writer: Mutex::new(None),
             indexing: IndexingState::new(),
-            cache: CacheState::new(),
+            cache: std::sync::Arc::new(CacheState::new()),
+            stale: std::sync::Arc::new(StaleSignal::new()),
             last_index_stats: Mutex::new(IndexStats::default()),
             metrics: Mutex::new(super::metrics::SessionMetrics::new()),
             is_primary: Arc::new(AtomicBool::new(true)),
@@ -804,7 +811,8 @@ impl McpServer {
             dir_cache: Mutex::new(None),
             notify_writer: Mutex::new(None),
             indexing: IndexingState::new(),
-            cache: CacheState::new(),
+            cache: std::sync::Arc::new(CacheState::new()),
+            stale: std::sync::Arc::new(StaleSignal::new()),
             last_index_stats: Mutex::new(IndexStats::default()),
             metrics: Mutex::new(super::metrics::SessionMetrics::new()),
             is_primary: Arc::new(AtomicBool::new(true)),
@@ -1509,26 +1517,9 @@ impl McpServer {
     /// promise true rather than aspirational (the two inline `json!` blocks this
     /// replaces were hand-copies of it).
     pub(super) fn resolve_fuzzy_name(&self, name: &str) -> Result<FuzzyResolution> {
-        Ok(match crate::resolve::resolve_fuzzy(self.db.conn(), name)? {
-            crate::resolve::FuzzyResolution::Unique(n) => FuzzyResolution::Unique(n),
-            crate::resolve::FuzzyResolution::Ambiguous(cands) => FuzzyResolution::Ambiguous(cands),
-            crate::resolve::FuzzyResolution::NotFound => FuzzyResolution::NotFound,
-        })
-    }
-
-    /// Check if a symbol name is ambiguous (≥2 non-test definitions). Fires on
-    /// both cross-file collisions AND same-file multi-definitions (e.g. two
-    /// `fn new()` in one module for different impl blocks) — the latter needs
-    /// `node_id`/`start_line` to disambiguate because `file_path` alone doesn't
-    /// uniquely identify the target. Delegates to `crate::resolve::detect_ambiguity`
-    /// so the MCP and CLI surfaces share one verdict (audit 2026-06-03 #6).
-    /// Returns the candidate definitions if ambiguous, None otherwise. Use
-    /// `crate::resolve::{ambiguity_message, candidates_to_json}` to render them.
-    pub(super) fn disambiguate_symbol(
-        &self,
-        name: &str,
-    ) -> Result<Option<Vec<crate::storage::queries::NameCandidate>>> {
-        crate::resolve::detect_ambiguity(self.db.conn(), name)
+        // (2.2) real implementation moved to QueryCtx (pure read: conn only);
+        // this wrapper serves find_references until 2.4 moves it too.
+        self.query_ctx()?.resolve_fuzzy_name(name)
     }
 
     pub fn db(&self) -> &Database {
@@ -2652,14 +2643,47 @@ impl McpServer {
     }
 
     fn dispatch_tool(&self, name: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
+        // Unified freshness gate (daemon-query-actorization 2.1): every data
+        // tool ensures the index exactly once, before its handler runs; the
+        // handler bodies below no longer call ensure_indexed themselves. This
+        // is the seam the read/write split lands on in the steps that follow.
+        // Admin tools keep out: status must not mutate, watch lifecycle tools
+        // manage indexing themselves, rebuild is its own entry.
+        if !matches!(
+            name,
+            "start_watch" | "stop_watch" | "get_index_status" | "rebuild_index"
+        ) && !should_skip_indexing(args)?
+        {
+            self.ensure_indexed()?;
+        }
+
+    // (2.2 transitional) Query-time single-file freshness for the tools now
+    // living on QueryCtx: their handlers can no longer reach the write-path
+    // helper. 2.3 replaces this with the hash-compare / actor-enqueue split.
+    // The helper normalizes internally (idempotent belt-and-braces), so raw
+    // arg values are correct here. Nested calls (module_overview folding
+    // find_dead_code) never pass through dispatch; the parent's refresh
+    // already covered the shared path (re-fresh is a hash no-op).
+    if !should_skip_indexing(args)? {
+        let fresh: Option<&str> = match name {
+            "module_overview" | "find_dead_code" | "dependency_graph" => {
+                args.get("path").and_then(serde_json::Value::as_str)
+            }
+            "get_call_graph" => args.get("file_path").and_then(serde_json::Value::as_str),
+            _ => None,
+        };
+        if fresh.is_some() {
+            self.ensure_file_fresh_opt(fresh)?;
+        }
+    }
         // `Type::method` → the index's `Type.method`, once, for every tool that
         // takes a symbol, unless the index stores the `::` spelling; and a
         // dotted name nothing is called → the `::` spelling a C++ nested type
-        // is stored under (see `resolve::canonical_symbol_spelling`). A
-        // spelling not stored yet may be in a file the tool's own
-        // `ensure_indexed` is about to index, so that runs first, as the CLI
-        // indexes new files before it maps (E2E round 4).
-        // The whitespace around a name goes before that (`resolve::trim_symbol_arg`).
+        // is stored under (see `resolve::canonical_symbol_spelling`). The
+        // whitespace around a name goes before that (`resolve::trim_symbol_arg`).
+        // (The freshness gate above already ran, so a spelling not stored yet
+        // was indexed before we resolve — the conditional ensure_indexed this
+        // paragraph used to carry is redundant now.)
         let mut canonical: Option<serde_json::Value> = None;
         for key in ["symbol_name", "function_name"] {
             if let Some(typed) = args.get(key).and_then(|v| v.as_str()) {
@@ -2667,10 +2691,6 @@ impl McpServer {
                 let mut spelled = s.to_string();
                 if s.contains("::") || s.contains('.') {
                     spelled = crate::resolve::canonical_symbol_spelling(self.db.conn(), s);
-                    if spelled != s && !should_skip_indexing(args)? {
-                        self.ensure_indexed()?;
-                        spelled = crate::resolve::canonical_symbol_spelling(self.db.conn(), s);
-                    }
                 }
                 if spelled != typed {
                     canonical.get_or_insert_with(|| args.clone())[key] = json!(spelled);
@@ -2680,20 +2700,22 @@ impl McpServer {
         let args = canonical.as_ref().unwrap_or(args);
         match name {
             "semantic_code_search" => self.tool_semantic_search(args),
-            "get_call_graph" => self.tool_get_call_graph(args),
-            "find_http_route" | "trace_http_chain" => self.tool_trace_http_chain(args),
+            "get_call_graph" => self.query_ctx()?.tool_get_call_graph(args),
+            "find_http_route" | "trace_http_chain" => {
+                self.query_ctx()?.tool_trace_http_chain(args)
+            }
             "get_ast_node" | "read_snippet" => self.tool_get_ast_node(args),
             "start_watch" => self.tool_start_watch(),
             "stop_watch" => self.tool_stop_watch(),
             "get_index_status" => self.tool_get_index_status(),
             "rebuild_index" => self.tool_rebuild_index(args),
-            "module_overview" => self.tool_module_overview(args),
-            "dependency_graph" => self.tool_dependency_graph(args),
+            "module_overview" => self.query_ctx()?.tool_module_overview(args),
+            "dependency_graph" => self.query_ctx()?.tool_dependency_graph(args),
             "find_similar_code" => self.tool_find_similar_code(args),
-            "project_map" => self.tool_project_map(args),
-            "ast_search" => self.tool_ast_search(args),
+            "project_map" => self.query_ctx()?.tool_project_map(args),
+            "ast_search" => self.query_ctx()?.tool_ast_search(args),
             "find_references" => self.tool_find_references(args),
-            "find_dead_code" => self.tool_find_dead_code(args),
+            "find_dead_code" => self.query_ctx()?.tool_find_dead_code(args),
             _ => Err(anyhow!("Unknown tool: {}", name)),
         }
     }

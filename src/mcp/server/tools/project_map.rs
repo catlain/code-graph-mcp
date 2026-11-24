@@ -41,7 +41,7 @@ fn compact_project_module(m: &serde_json::Value) -> serde_json::Value {
     obj
 }
 
-impl McpServer {
+impl QueryCtx {
     pub(in crate::mcp::server) fn tool_project_map(
         &self,
         args: &serde_json::Value,
@@ -58,9 +58,7 @@ impl McpServer {
             _ => Some(arg_clamped(args, "max_tokens", "project_map", 0)? as usize),
         };
 
-        if !should_skip_indexing(args)? {
-            self.ensure_indexed()?;
-        }
+        // (2.1) freshness gate moved to dispatch_tool.
         let compact = arg_bool(args, "compact", false)?;
 
         // Return cached result if fresh (< 60s) — project_map is expensive and rarely changes mid-session
@@ -82,7 +80,7 @@ impl McpServer {
             cached
         } else {
             let (modules, deps, entry_points, hot_functions) =
-                queries::get_project_map(self.db.conn())?;
+                queries::get_project_map(self.conn())?;
 
             let modules_json: Vec<serde_json::Value> = modules
                 .iter()
@@ -182,7 +180,7 @@ impl McpServer {
             // an unbounded response and an unbounded render.
             let limit = centrality_limit;
             let ranked =
-                crate::graph::centrality::betweenness_centrality(self.db.conn(), false, limit)?;
+                crate::graph::centrality::betweenness_centrality(self.conn(), false, limit)?;
             let centrality_json: Vec<serde_json::Value> = ranked
                 .iter()
                 .map(|c| {

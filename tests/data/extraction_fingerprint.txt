@@ -5,7 +5,7 @@
 # Do not hand-edit the hex — regenerate, so the recorded version is the
 # one that was actually in the tree when the digest was taken.
 
-extraction_fingerprint = 9b9f1ccdac7dca9a83d5b9327916ae7582cafe502d2fbcfc6562c5cb9017ce22
+extraction_fingerprint = 139712031387e4bc77d595e48efd57176df5ef6a13a22c1400f26a2aa07fc4e3
 extraction_recorded_at_index_version = 124
 
 schema_fingerprint = b5497aef09cf6302dcc7246998c22fc5a1741416de90ce07ee73047e632a6f19

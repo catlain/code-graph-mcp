@@ -70,7 +70,7 @@ fn seed_ids(results: &crate::graph::query::CallGraphResult) -> Vec<i64> {
         .collect()
 }
 
-impl McpServer {
+impl QueryCtx {
     /// `boundaries` for an empty caller result (P1 #4): the dynamic-dispatch
     /// sites naming `symbol`, and its calls with no resolved target (D#229)
     /// listed nearest the `near` definitions; shared by `get_call_graph`,
@@ -85,7 +85,7 @@ impl McpServer {
             return Ok(None);
         };
         Ok(
-            crate::graph::boundaries::for_empty_result(self.db.conn(), root, symbol, near)?
+            crate::graph::boundaries::for_empty_result(self.conn(), root, symbol, near)?
                 .map(|b| b.to_json()),
         )
     }
@@ -165,12 +165,10 @@ impl McpServer {
                 .unwrap_or(crate::domain::DEFAULT_RISK_CONF_FLOOR);
         let min_conf_rank = crate::domain::confidence_rank(min_conf_tier);
 
-        if !should_skip_indexing(args)? {
-            self.ensure_indexed()?;
-            // Edit-aware: if the agent named a specific file, sync-refresh it
-            // before answering so post-Edit queries don't see stale call edges.
-            self.ensure_file_fresh_opt(file_path)?;
-        }
+        // (2.1) ensure_indexed moved to dispatch_tool; (2.2) the edit-aware
+        // single-file refresh moved there too (QueryCtx cannot reach the write
+        // path) — dispatch refreshes `file_path` before this handler runs, so
+        // post-Edit queries don't see stale call edges.
 
         let ambiguity = |cands: &[crate::storage::queries::NameCandidate], name: &str| {
             json!({
@@ -197,7 +195,7 @@ impl McpServer {
         // names. A dotted name nothing is qualified-named is its last part: the
         // fuzzy step ran over the whole string, and flask `Flask.route`
         // answered for `FlaskGroup` (D#435).
-        let selection = match crate::resolve::select_symbol(self.db.conn(), typed, file_path)? {
+        let selection = match crate::resolve::select_symbol(self.conn(), typed, file_path)? {
             Ok(selection) => selection,
             Err(crate::resolve::SymbolSelectionError::Ambiguous(cands)) => {
                 return Ok(ambiguity(&cands, typed));
@@ -207,7 +205,7 @@ impl McpServer {
             // index" misreported.
             Err(crate::resolve::SymbolSelectionError::QualifiedNotFound) => {
                 let fp = file_path.unwrap_or_default();
-                let miss = crate::resolve::file_selector_miss(self.db.conn(), typed, fp)?;
+                let miss = crate::resolve::file_selector_miss(self.conn(), typed, fp)?;
                 return Err(anyhow!(miss.message(typed, fp)));
             }
         };
@@ -227,7 +225,7 @@ impl McpServer {
         let ambiguous = match file_path {
             None => self.disambiguate_symbol(function_name)?,
             Some(fp) => {
-                crate::resolve::detect_same_file_ambiguity(self.db.conn(), function_name, fp)?
+                crate::resolve::detect_same_file_ambiguity(self.conn(), function_name, fp)?
             }
         };
         if let Some(cands) = ambiguous {
@@ -235,7 +233,7 @@ impl McpServer {
         }
 
         let results = crate::graph::query::get_call_graph_filtered(
-            self.db.conn(),
+            self.conn(),
             function_name,
             direction,
             depth,
@@ -253,7 +251,7 @@ impl McpServer {
         // name defined nowhere in an indexed file still gets the fuzzy step,
         // and its pick is checked below.
         if let (Some(fp), false) = (file_path, has_seed) {
-            let miss = crate::resolve::file_selector_miss(self.db.conn(), function_name, fp)?;
+            let miss = crate::resolve::file_selector_miss(self.conn(), function_name, fp)?;
             if !miss.defined_nowhere() {
                 return Err(anyhow!(miss.message(function_name, fp)));
             }
@@ -262,7 +260,7 @@ impl McpServer {
             match self.resolve_fuzzy_name(function_name)? {
                 FuzzyResolution::Unique(resolved) => {
                     let results2 = crate::graph::query::get_call_graph_filtered(
-                        self.db.conn(),
+                        self.conn(),
                         &resolved,
                         direction,
                         depth,
@@ -272,7 +270,7 @@ impl McpServer {
                     if let Some(fp) = file_path {
                         if !results2.nodes.iter().any(|n| n.depth == 0) {
                             let miss =
-                                crate::resolve::file_selector_miss(self.db.conn(), &resolved, fp)?;
+                                crate::resolve::file_selector_miss(self.conn(), &resolved, fp)?;
                             // Say which name was looked for: the caller typed
                             // another one (the CLI prints "Resolved 'X' → 'Y'").
                             return Err(anyhow!(
@@ -331,7 +329,7 @@ impl McpServer {
                 }
                 FuzzyResolution::NotFound => {
                     if !has_seed {
-                        if crate::resolve::external_only(self.db.conn(), function_name)? {
+                        if crate::resolve::external_only(self.conn(), function_name)? {
                             return Err(anyhow!(crate::resolve::external_only_message(
                                 function_name,
                                 crate::resolve::Surface::Mcp
@@ -626,7 +624,7 @@ impl McpServer {
             .iter()
             .filter_map(|n| n["node_id"].as_i64())
             .collect();
-        let in_degree = budget::caller_counts(self.db.conn(), &ids)?;
+        let in_degree = budget::caller_counts(self.conn(), &ids)?;
         let n = all_nodes.len();
         let depth = |i: usize| all_nodes[i]["depth"].as_i64().unwrap_or(0);
         let order = budget::order_by_importance(n, |i| {
@@ -696,5 +694,19 @@ impl McpServer {
             },
         )
         .output)
+    }
+}
+
+impl McpServer {
+    /// Transitional thin wrapper (2.2): `find_references` and
+    /// `get_ast_node` still live on the server until the 2.4 move brings
+    /// them onto QueryCtx; this delegates so the shared helper keeps a
+    /// single real implementation.
+    pub(in crate::mcp::server) fn empty_result_boundaries(
+        &self,
+        symbol: &str,
+        near: &[i64],
+    ) -> Result<Option<serde_json::Value>> {
+        self.query_ctx()?.empty_result_boundaries(symbol, near)
     }
 }
