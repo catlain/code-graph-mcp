@@ -11,8 +11,8 @@
 //! snapshot installs and index rebuilds.
 //!
 //! Field staging (design.md 1.2 freeze — minimum set + actor handle):
-//! - `stale` + `cache` land now; the background writer that arms `stale`
-//!   arrives in 2.3, so the signal reads forever-fresh until then.
+//! - `stale` + `cache` landed in 2.2; 2.3's project actor (`actor.rs`) arms
+//!   `stale` from the write side.
 //! - The `actor` handle joins in 2.5 when management tools move onto the
 //!   command channel.
 //!
@@ -44,20 +44,15 @@ pub(super) const INPUT_REFRESH_TOOLS: &[(&str, &str)] = &[
     ("get_call_graph", "file_path"),
 ];
 
-/// Freshness signal shared between query contexts and (from 2.3) the
-/// background writer. `stale` is the user-visible verdict — "this answer
-/// predates a write that has landed"; `pending` counts writes known to be
-/// in flight (a query that sees `pending > 0` may mark itself stale without
-/// the writer having finished).
-///
-/// 2.2: no writer exists yet, so [`StaleSignal::is_stale`] is
-/// forever-false. The type lands now so 2.3 wires the writer without
-/// touching query-side signatures.
+/// Freshness signal shared between query contexts and the project actor.
+/// `stale` is the verdict the 2.4/4.2 disclosure reads — "an answer from this
+/// snapshot may predate a change on disk": a refresh is queued or in flight,
+/// or staleness was detected that no writer took. `pending` counts the files
+/// handed to the actor and not yet applied, so a query that sees it non-zero
+/// knows a write is under way without waiting for it (D1).
 pub(crate) struct StaleSignal {
     stale: AtomicBool,
-    /// Write-side counter (2.3 arms it: incremented on enqueue, decremented
-    /// on completion) — intentionally unread until the actor exists.
-    #[allow(dead_code)]
+    /// Files queued for the actor and not yet applied.
     pending: AtomicUsize,
 }
 
@@ -69,11 +64,40 @@ impl StaleSignal {
         }
     }
 
-    /// Whether a write has landed that this context's snapshot may predate.
-    /// 2.2: always false — the writer that arms it arrives in 2.3.
-    #[allow(dead_code)] // armed + consulted from 2.3 (freshness rewrite)
+    /// Whether an answer from the current snapshot may predate a write.
+    #[allow(dead_code)] // consulted from 2.4 (`_index_stale` disclosure)
     pub(crate) fn is_stale(&self) -> bool {
         self.stale.load(Ordering::Acquire)
+    }
+
+    /// Files handed to the actor and not applied yet. `wait_idle` polls this.
+    pub(crate) fn pending(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    /// The query side classified `n` files stale and queued them.
+    pub(crate) fn queued(&self, n: usize) {
+        self.pending.fetch_add(n, Ordering::AcqRel);
+        self.stale.store(true, Ordering::Release);
+    }
+
+    /// The actor finished (applied, skipped or failed) `n` files. When nothing
+    /// is left in flight the flag comes down — unless the caller follows with
+    /// [`Self::mark_unqueued`], which is how a skipped or failed batch keeps
+    /// the snapshot marked while it is not current.
+    pub(crate) fn applied(&self, n: usize) {
+        let left = self.pending.fetch_sub(n, Ordering::AcqRel).saturating_sub(n);
+        if left == 0 {
+            self.stale.store(false, Ordering::Release);
+        }
+    }
+
+    /// Staleness that no writer will act on — a read-only instance, a full
+    /// queue, or an apply that was skipped or failed. Stays set until the next
+    /// successful apply; the next query still classifies those files
+    /// `Reindex`, so the queue self-heals on use.
+    pub(crate) fn mark_unqueued(&self) {
+        self.stale.store(true, Ordering::Release);
     }
 }
 
@@ -96,8 +120,9 @@ pub(crate) struct QueryCtx {
     /// Keyed per project once C3's multi-project daemon lands (task 3.2);
     /// single-project keys are correct today.
     pub(crate) cache: Arc<CacheState>,
-    /// Freshness signal — forever-fresh until the 2.3 writer exists.
-    #[allow(dead_code)] // consulted from 2.3 (stale disclosure)
+    /// Freshness signal — armed by the project actor (2.3), read by the 2.4
+    /// `_index_stale` disclosure.
+    #[allow(dead_code)] // consulted from 2.4 (stale disclosure)
     pub(crate) stale: Arc<StaleSignal>,
 }
 

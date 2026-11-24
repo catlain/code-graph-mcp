@@ -30,9 +30,11 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 // indexing, cache invalidation, lock recovery, dispatch, and these. Both are
 // `impl McpServer` blocks in their own files: same type, same privacy scope,
 // no API change.
+mod actor;
 mod backfill;
 mod freshness;
 mod idle;
+use actor::ActorHandle;
 use freshness::RESULT_REFRESH_TOOLS;
 use query_ctx::INPUT_REFRESH_TOOLS;
 
@@ -469,7 +471,7 @@ impl CacheState {
 pub struct McpServer {
     pub(super) registry: ToolRegistry,
     pub(super) db: Database,
-    pub(super) embedding_model: Mutex<Option<EmbeddingModel>>,
+    pub(super) embedding_model: Arc<Mutex<Option<EmbeddingModel>>>,
     pub(super) project_root: Option<PathBuf>,
     pub(super) indexed: Mutex<bool>,
     pub(super) watcher: Arc<Mutex<Option<WatcherState>>>,
@@ -484,6 +486,10 @@ pub struct McpServer {
     pub(super) cache: std::sync::Arc<CacheState>,
     /// Freshness signal read-side contexts share (armed by the 2.3 writer).
     pub(super) stale: std::sync::Arc<StaleSignal>,
+    /// The project's one write-side worker for query-time freshness (2.3):
+    /// classified refresh plans go to it and the query never waits (D1).
+    /// Joined in `Drop` before the index lock is released.
+    actor: ActorHandle,
     /// Last indexing stats (skipped files, truncations) for observability.
     pub(super) last_index_stats: Mutex<IndexStats>,
     /// Aggregated session metrics, flushed to .code-graph/usage.jsonl at shutdown.
@@ -613,12 +619,20 @@ impl McpServer {
             Self::maybe_install_snapshot(project_root);
         }
 
-        let embedding_model = EmbeddingModel::load()?;
+        let embedding_model = Arc::new(Mutex::new(EmbeddingModel::load()?));
         let db = Self::open_db_for_role(&db_path, is_primary)?;
+        let cache = Arc::new(CacheState::new());
+        let stale = Arc::new(StaleSignal::new());
+        let actor = ActorHandle::spawn(
+            Some(project_root),
+            Arc::clone(&embedding_model),
+            Arc::clone(&cache),
+            Arc::clone(&stale),
+        );
         Ok(Self {
             registry: ToolRegistry::new(),
             db,
-            embedding_model: Mutex::new(embedding_model),
+            embedding_model,
             project_root: Some(project_root.to_path_buf()),
             indexed: Mutex::new(false),
             watcher: Arc::new(Mutex::new(None)),
@@ -628,8 +642,9 @@ impl McpServer {
             dir_cache: Mutex::new(None),
             notify_writer: Mutex::new(None),
             indexing: IndexingState::new(),
-            cache: std::sync::Arc::new(CacheState::new()),
-            stale: std::sync::Arc::new(StaleSignal::new()),
+            cache,
+            stale,
+            actor,
             last_index_stats: Mutex::new(IndexStats::default()),
             metrics: Mutex::new(super::metrics::SessionMetrics::new()),
             is_primary: Arc::new(AtomicBool::new(is_primary)),
@@ -767,10 +782,20 @@ impl McpServer {
     #[cfg(test)]
     pub fn new_test() -> Self {
         let db = Database::open(Path::new(":memory:")).unwrap();
+        let embedding_model = Arc::new(Mutex::new(None));
+        let cache = Arc::new(CacheState::new());
+        let stale = Arc::new(StaleSignal::new());
+        // No project: nothing to refresh, `enqueue` reports "not queued".
+        let actor = ActorHandle::spawn(
+            None,
+            Arc::clone(&embedding_model),
+            Arc::clone(&cache),
+            Arc::clone(&stale),
+        );
         Self {
             registry: ToolRegistry::new(),
             db,
-            embedding_model: Mutex::new(None),
+            embedding_model,
             project_root: None,
             indexed: Mutex::new(false),
             watcher: Arc::new(Mutex::new(None)),
@@ -780,8 +805,9 @@ impl McpServer {
             dir_cache: Mutex::new(None),
             notify_writer: Mutex::new(None),
             indexing: IndexingState::new(),
-            cache: std::sync::Arc::new(CacheState::new()),
-            stale: std::sync::Arc::new(StaleSignal::new()),
+            cache,
+            stale,
+            actor,
             last_index_stats: Mutex::new(IndexStats::default()),
             metrics: Mutex::new(super::metrics::SessionMetrics::new()),
             is_primary: Arc::new(AtomicBool::new(true)),
@@ -799,10 +825,19 @@ impl McpServer {
         let db_dir = project_root.join(CODE_GRAPH_DIR);
         std::fs::create_dir_all(&db_dir).unwrap();
         let db = Database::open(&db_dir.join("index.db")).unwrap();
+        let embedding_model = Arc::new(Mutex::new(None));
+        let cache = Arc::new(CacheState::new());
+        let stale = Arc::new(StaleSignal::new());
+        let actor = ActorHandle::spawn(
+            Some(project_root),
+            Arc::clone(&embedding_model),
+            Arc::clone(&cache),
+            Arc::clone(&stale),
+        );
         Self {
             registry: ToolRegistry::new(),
             db,
-            embedding_model: Mutex::new(None),
+            embedding_model,
             project_root: Some(project_root.to_path_buf()),
             indexed: Mutex::new(false),
             watcher: Arc::new(Mutex::new(None)),
@@ -812,8 +847,9 @@ impl McpServer {
             dir_cache: Mutex::new(None),
             notify_writer: Mutex::new(None),
             indexing: IndexingState::new(),
-            cache: std::sync::Arc::new(CacheState::new()),
-            stale: std::sync::Arc::new(StaleSignal::new()),
+            cache,
+            stale,
+            actor,
             last_index_stats: Mutex::new(IndexStats::default()),
             metrics: Mutex::new(super::metrics::SessionMetrics::new()),
             is_primary: Arc::new(AtomicBool::new(true)),
@@ -2754,6 +2790,15 @@ impl McpServer {
 
 impl Drop for McpServer {
     fn drop(&mut self) {
+        // Stop the actor while the index lock is still ours: a refresh it is
+        // applying must not outlive the lock that authorizes it. Dropping the
+        // handle closes the channel and joins the thread (what is already
+        // queued is drained first).
+        let actor = std::mem::replace(
+            &mut self.actor,
+            ActorHandle::detached(Arc::clone(&self.stale)),
+        );
+        drop(actor);
         // Release the index lock on drop (covers panics, not SIGKILL)
         if self.is_primary() {
             if let Some(ref root) = self.project_root {
