@@ -12,7 +12,10 @@
 //! 2. **CLI ↔ MCP query-time freshness parity** (AUDIT-2026-07-16 MED-2 follow-up):
 //!    every line-number-emitting CLI subcommand must resync stale files via
 //!    `refresh_files_if_stale` before reading line numbers out of the DB, and every
-//!    file-path-accepting MCP tool must do the same via `ensure_file_fresh_opt`.
+//!    file-path-accepting MCP tool must do the same via `ensure_file_fresh_opt` —
+//!    either in its own handler body (`MCP_FRESHNESS_TOOLS`) or, when the handler
+//!    lives on the read-only `QueryCtx`, through the `dispatch_tool` gate
+//!    (`MCP_GATE_FRESH_TOOLS` ↔ `INPUT_REFRESH_TOOLS` in query_ctx.rs).
 //!    A new command that emits line numbers without wiring in the resync ships a
 //!    stale-line-number regression. The source-scanning guards below lock the known
 //!    call sites so a missing one fails CI instead of shipping.
@@ -1317,20 +1320,31 @@ const CLI_FRESHNESS_HANDLERS: &[&str] = &[
 /// producing "0 test file(s) to re-run" from a real change (audit CON-03).
 const CLI_INPUT_REFRESH_HANDLERS: &[&str] = &["cmd_affected", "cmd_deps"];
 
-/// File-path-accepting MCP tools. Each MUST call `ensure_file_fresh_opt` (the MCP
-/// shared resync path) so an edited file is reindexed before its line numbers are
-/// read. ADD NEW FILE-PATH-ACCEPTING MCP TOOLS HERE.
+/// File-path-accepting MCP tools whose handler runs on `McpServer` and calls
+/// `ensure_file_fresh_opt` (the MCP shared resync path) in its own body, so an
+/// edited file is reindexed before its line numbers are read. Handlers that live
+/// on the read-only `QueryCtx` cannot make that call — they go in
+/// `MCP_GATE_FRESH_TOOLS` instead. A path-taking tool belongs in exactly one of
+/// the two lists.
 const MCP_FRESHNESS_TOOLS: &[(&str, &str)] = &[
+    ("src/mcp/server/tools/ast_node.rs", "tool_get_ast_node"),
+    ("src/mcp/server/tools/refs.rs", "tool_find_references"),
+];
+
+/// File-path-accepting MCP tools whose handler lives on `QueryCtx` (daemon-
+/// query-actorization 2.2) and is therefore refreshed by the `dispatch_tool`
+/// gate, from the production table `INPUT_REFRESH_TOOLS` (query_ctx.rs) — the
+/// guard below reads that table, not a copy. Entries are (handler file, handler
+/// fn); the tool name is the fn name without its `tool_` prefix.
+const MCP_GATE_FRESH_TOOLS: &[(&str, &str)] = &[
     ("src/mcp/server/tools/advanced.rs", "tool_dependency_graph"),
     // find_dead_code was the SIXTH path-taking tool and the one this
     // hand-list missed — the same tool the v0.107.0 entry-normalization
     // hand-enum missed (audit 2026-08-02 MED-6). If you add a path-taking
-    // tool, it goes here AND calls ensure_file_fresh_opt.
+    // tool onto QueryCtx, it goes here AND into INPUT_REFRESH_TOOLS.
     ("src/mcp/server/tools/advanced.rs", "tool_find_dead_code"),
-    ("src/mcp/server/tools/ast_node.rs", "tool_get_ast_node"),
     ("src/mcp/server/tools/callgraph.rs", "tool_get_call_graph"),
     ("src/mcp/server/tools/overview.rs", "tool_module_overview"),
-    ("src/mcp/server/tools/refs.rs", "tool_find_references"),
 ];
 
 /// A CLI handler is "missing" the resync if its fn body has no `refresh_files_if_stale(`
@@ -1389,6 +1403,99 @@ fn mcp_file_path_tools_call_ensure_fresh() {
     );
 }
 
+/// The `INPUT_REFRESH_TOOLS` tool names as spelled in the source (first string of
+/// each `(tool, arg_key)` entry), so the gate guard reads the production table
+/// rather than a copy of it.
+fn parse_input_refresh_tools(src: &str) -> Vec<String> {
+    let start = src
+        .find("INPUT_REFRESH_TOOLS: &[(&str, &str)] = &[")
+        .expect("INPUT_REFRESH_TOOLS declaration not found — has it been renamed?");
+    let body = &src[start..];
+    let end = body.find("];").expect("unterminated INPUT_REFRESH_TOOLS");
+    body[..end]
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            // Only tuple list entries; prose in a block comment must not count.
+            l.strip_prefix("(\"")
+                .and_then(|r| r.split('"').next())
+                .filter(|_| l.ends_with("),"))
+                .map(|s| s.to_string())
+        })
+        .collect()
+}
+
+fn input_refresh_tools() -> Vec<String> {
+    let src = fs::read_to_string("src/mcp/server/query_ctx.rs")
+        .expect("read src/mcp/server/query_ctx.rs — has the module moved?");
+    parse_input_refresh_tools(&src)
+}
+
+fn gate_tools_missing_from_table(listed: &[String]) -> Vec<String> {
+    MCP_GATE_FRESH_TOOLS
+        .iter()
+        .filter_map(|(_, handler)| handler.strip_prefix("tool_"))
+        .filter(|tool| !listed.iter().any(|l| l == tool))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn mcp_gate_tools_are_refreshed_at_dispatch() {
+    let listed = input_refresh_tools();
+    assert!(
+        listed.len() >= 4,
+        "parsed INPUT_REFRESH_TOOLS as {listed:?} — the parse, not the table, is what broke"
+    );
+    let missing = gate_tools_missing_from_table(&listed);
+    assert!(
+        missing.is_empty(),
+        "MCP tool(s) {missing:?} take a file path but are not in INPUT_REFRESH_TOOLS \
+         (src/mcp/server/query_ctx.rs) — their QueryCtx handler cannot refresh on its own, \
+         so the dispatch gate is the only seam and it skips them: edited files are served \
+         with stale line numbers. Add the (tool, arg key) entry."
+    );
+    // The table is only coverage if the gate still consults it and still calls
+    // the refresher — a listed tool whose gate wiring was deleted reads as covered.
+    let src = fs::read_to_string("src/mcp/server/mod.rs").expect("read src/mcp/server/mod.rs");
+    let gate = fn_region(&src, "dispatch_tool");
+    assert!(
+        gate.contains("INPUT_REFRESH_TOOLS") && gate.contains("ensure_file_fresh_opt("),
+        "`dispatch_tool` no longer consults INPUT_REFRESH_TOOLS / calls ensure_file_fresh_opt \
+         — the {listed:?} entries are dead letters. Re-wire the gate, or move these tools \
+         back into MCP_FRESHNESS_TOOLS."
+    );
+    let both: Vec<_> = MCP_FRESHNESS_TOOLS
+        .iter()
+        .filter(|e| MCP_GATE_FRESH_TOOLS.contains(e))
+        .collect();
+    assert!(
+        both.is_empty(),
+        "listed in both MCP_FRESHNESS_TOOLS and MCP_GATE_FRESH_TOOLS: {both:?} — a \
+         path-taking tool has exactly one refresh seam"
+    );
+}
+
+/// Permanent negative control: dropping an entry from a working copy of the
+/// production table must make the gate guard report that tool as missing. Proves
+/// the guard fires on a real omission without mutating the shared src on disk.
+#[test]
+fn mcp_gate_freshness_guard_detects_missing_tool() {
+    let src =
+        fs::read_to_string("src/mcp/server/query_ctx.rs").expect("read src/mcp/server/query_ctx.rs");
+    let broken = src.replace(
+        "(\"module_overview\", \"path\"),",
+        "/* neutralized for negative control */",
+    );
+    assert_ne!(broken, src, "negative control never applied — anchor text drifted");
+    let missing = gate_tools_missing_from_table(&parse_input_refresh_tools(&broken));
+    assert!(
+        missing.iter().any(|t| t == "module_overview"),
+        "negative control failed: dropping module_overview from INPUT_REFRESH_TOOLS should \
+         flag it as missing, but got {missing:?}"
+    );
+}
+
 /// MCP tools whose `path` argument names a DIRECTORY (or is omitted entirely),
 /// not a file. `ensure_file_fresh_opt` cannot serve them — it classifies a
 /// directory as fresh and returns, `did_reindex` stays false, and the caches it
@@ -1441,8 +1548,8 @@ fn directory_scoped_mcp_tools_are_result_refreshed() {
         "directory-scoped MCP tool(s) {missing:?} are not in RESULT_REFRESH_TOOLS. \
          `ensure_file_fresh_opt` is a no-op for a directory path, so without result-set \
          refresh they answer from a pre-edit index with no disclosure — and the \
-         mcp_file_path_tools_call_ensure_fresh guard above will still pass, because the \
-         no-op call is present in the source."
+         file-path guards above will still pass, because the (no-op) refresh \
+         is wired for them."
     );
 }
 

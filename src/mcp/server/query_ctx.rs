@@ -31,6 +31,19 @@ use rusqlite::Connection;
 use super::{CacheState, FuzzyResolution, McpServer, CODE_GRAPH_DIR};
 use crate::storage::db::Database;
 
+/// Tools whose file-path ARGUMENT is refreshed by the `dispatch_tool` gate
+/// before the handler runs: `(tool name, argument key)`. Their handlers live
+/// on `QueryCtx` (read-only connection) and cannot reach
+/// `ensure_file_fresh_opt`; the gate is their one write-side seam. The parity
+/// guard in tests/freshness_parity.rs reads THIS table, so a path-taking tool
+/// that moves onto QueryCtx goes here — not into its handler body.
+pub(super) const INPUT_REFRESH_TOOLS: &[(&str, &str)] = &[
+    ("module_overview", "path"),
+    ("find_dead_code", "path"),
+    ("dependency_graph", "path"),
+    ("get_call_graph", "file_path"),
+];
+
 /// Freshness signal shared between query contexts and (from 2.3) the
 /// background writer. `stale` is the user-visible verdict — "this answer
 /// predates a write that has landed"; `pending` counts writes known to be

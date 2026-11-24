@@ -34,6 +34,7 @@ mod backfill;
 mod freshness;
 mod idle;
 use freshness::RESULT_REFRESH_TOOLS;
+use query_ctx::INPUT_REFRESH_TOOLS;
 
 pub const INSTRUCTIONS_QUIET: &str = "code-graph-mcp ready: `code-graph-mcp callgraph X` / `impact X` / `affected <files>` / `refs X` / `show X` / `overview <dir>`; all commands: `code-graph-mcp --help`.";
 
@@ -2642,40 +2643,70 @@ impl McpServer {
         result
     }
 
+    /// Data tools that pass through the unified index-freshness gate — the
+    /// non-admin arms of the route `match` in `dispatch_tool`, spelled exactly
+    /// as routed. Callable-only names included: the v0.18.4 folded backends and
+    /// the `read_snippet` / `find_http_route` aliases (they are NOT all in
+    /// `tools/list`, so the registry cannot answer this). Hand-mirrored from the
+    /// route; tests/dispatch_gate_parity.rs fails if the two drift.
+    const GATED_TOOLS: &[&str] = &[
+        "semantic_code_search",
+        "get_call_graph",
+        "find_http_route",
+        "trace_http_chain",
+        "get_ast_node",
+        "read_snippet",
+        "module_overview",
+        "dependency_graph",
+        "find_similar_code",
+        "project_map",
+        "ast_search",
+        "find_references",
+        "find_dead_code",
+    ];
+
+    /// Route arms that bypass the gate: the watch lifecycle tools and
+    /// `rebuild_index` manage indexing themselves, `get_index_status` only
+    /// observes.
+    const ADMIN_TOOLS: &[&str] =
+        &["start_watch", "stop_watch", "get_index_status", "rebuild_index"];
+
     fn dispatch_tool(&self, name: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
+        // An unrecognized name never reaches the gate: it fails fast with the
+        // very "Unknown tool" error it got before the gate existed — no
+        // promotion attempt, no startup-indexing wait, no progress
+        // notifications for a call that cannot be served (tests/plugin_e2e.rs
+        // `test_stdio_unknown_tool`). The route `match` below is what makes a
+        // name callable; the two lists above mirror it.
+        let gated = Self::GATED_TOOLS.contains(&name);
+        if !gated && !Self::ADMIN_TOOLS.contains(&name) {
+            return Err(anyhow::anyhow!("Unknown tool: {}", name));
+        }
         // Unified freshness gate (daemon-query-actorization 2.1): every data
         // tool ensures the index exactly once, before its handler runs; the
         // handler bodies below no longer call ensure_indexed themselves. This
         // is the seam the read/write split lands on in the steps that follow.
-        // Admin tools keep out: status must not mutate, watch lifecycle tools
-        // manage indexing themselves, rebuild is its own entry.
-        if !matches!(
-            name,
-            "start_watch" | "stop_watch" | "get_index_status" | "rebuild_index"
-        ) && !should_skip_indexing(args)?
-        {
+        if gated && !should_skip_indexing(args)? {
             self.ensure_indexed()?;
         }
 
-    // (2.2 transitional) Query-time single-file freshness for the tools now
-    // living on QueryCtx: their handlers can no longer reach the write-path
-    // helper. 2.3 replaces this with the hash-compare / actor-enqueue split.
-    // The helper normalizes internally (idempotent belt-and-braces), so raw
-    // arg values are correct here. Nested calls (module_overview folding
-    // find_dead_code) never pass through dispatch; the parent's refresh
-    // already covered the shared path (re-fresh is a hash no-op).
-    if !should_skip_indexing(args)? {
-        let fresh: Option<&str> = match name {
-            "module_overview" | "find_dead_code" | "dependency_graph" => {
-                args.get("path").and_then(serde_json::Value::as_str)
+        // (2.2 transitional) Query-time single-file freshness for the tools now
+        // living on QueryCtx: their handlers can no longer reach the write-path
+        // helper. 2.3 replaces this with the hash-compare / actor-enqueue split.
+        // The helper normalizes internally (idempotent belt-and-braces), so raw
+        // arg values are correct here. Nested calls (module_overview folding
+        // find_dead_code) never pass through dispatch; the parent's refresh
+        // already covered the shared path (re-fresh is a hash no-op).
+        if !should_skip_indexing(args)? {
+            let fresh: Option<&str> = INPUT_REFRESH_TOOLS
+                .iter()
+                .find(|(tool, _)| *tool == name)
+                .and_then(|(_, key)| args.get(*key))
+                .and_then(serde_json::Value::as_str);
+            if let Some(path) = fresh {
+                self.ensure_file_fresh_opt(Some(path))?;
             }
-            "get_call_graph" => args.get("file_path").and_then(serde_json::Value::as_str),
-            _ => None,
-        };
-        if fresh.is_some() {
-            self.ensure_file_fresh_opt(fresh)?;
         }
-    }
         // `Type::method` → the index's `Type.method`, once, for every tool that
         // takes a symbol, unless the index stores the `::` spelling; and a
         // dotted name nothing is called → the `::` spelling a C++ nested type
