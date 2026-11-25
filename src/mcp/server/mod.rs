@@ -35,7 +35,6 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 mod actor;
 mod backfill;
 mod freshness;
-mod idle;
 mod panic_guard;
 use actor::ActorHandle;
 use freshness::{
@@ -164,9 +163,7 @@ use super::protocol::{JsonRpcRequest, JsonRpcResponse};
 use super::tools::ToolRegistry;
 use crate::domain::CODE_GRAPH_DIR;
 use crate::embedding::model::EmbeddingModel;
-use crate::indexer::lock::{
-    acquire_index_lock_at_startup, release_index_lock, try_acquire_index_lock,
-};
+use crate::indexer::lock::{acquire_index_lock_at_startup, release_index_lock};
 use crate::indexer::pipeline::{
     remove_stale_indexing_status, run_full_index, run_incremental_index_cached, IndexPhase,
     IndexStats, INDEXING_STATUS_FILE,
@@ -213,9 +210,6 @@ pub(super) const INCREMENTAL_DEBOUNCE_SECS: u64 = 30;
 /// rest of the session".
 pub(super) const WATCHER_BACKSTOP_SECS: u64 = 300;
 
-/// Minimum spacing between secondary → primary lock re-acquisition attempts.
-pub(super) const PROMOTION_RETRY_SECS: u64 = 30;
-
 /// Freshness timings, held as server state rather than read from consts at the
 /// use site.
 ///
@@ -231,8 +225,6 @@ pub(super) struct TimingConfig {
     pub(super) incremental_debounce: std::time::Duration,
     /// Backstop rescan interval while a watcher IS active (see [`WATCHER_BACKSTOP_SECS`]).
     pub(super) watcher_backstop: std::time::Duration,
-    /// Throttle for secondary → primary re-acquisition attempts.
-    pub(super) promotion_retry: std::time::Duration,
 }
 
 impl Default for TimingConfig {
@@ -240,7 +232,6 @@ impl Default for TimingConfig {
         Self {
             incremental_debounce: std::time::Duration::from_secs(INCREMENTAL_DEBOUNCE_SECS),
             watcher_backstop: std::time::Duration::from_secs(WATCHER_BACKSTOP_SECS),
-            promotion_retry: std::time::Duration::from_secs(PROMOTION_RETRY_SECS),
         }
     }
 }
@@ -255,7 +246,6 @@ impl TimingConfig {
         Self {
             incremental_debounce: std::time::Duration::ZERO,
             watcher_backstop: std::time::Duration::from_secs(3600),
-            promotion_retry: std::time::Duration::ZERO,
         }
     }
 }
@@ -476,12 +466,7 @@ impl CacheState {
 ///   4. watcher
 ///   5. cache.cached_project_map / cache.cached_module_overviews
 ///   6. embedding_model
-///   7. promoted_db (innermost; `write_db()` may be called under 6 but never
-///      the reverse, and it must NOT be re-entered while a `WriteDb` is alive)
-///   8. metrics
-///
-/// `last_promotion_attempt` is leaf-only (taken and released inside
-/// `try_promote_to_primary` before any other lock).
+///   7. metrics
 ///
 // 3.3: test-only progress tap callback (see `McpServer::progress_tap`).
 // Absent from every non-test build.
@@ -523,23 +508,15 @@ pub struct McpServer {
     /// True if this instance holds the index lock (primary indexer).
     /// Secondary instances skip indexing/watching and read the DB in read-only mode.
     ///
-    /// Mutable state, not a construction-time constant: a secondary re-attempts
-    /// the lock from `ensure_indexed` (throttled by `timing.promotion_retry`)
-    /// and flips this on when the previous primary is gone. Read through
-    /// [`McpServer::is_primary`].
+    /// 4.1: with the promotion chain retired the role is decided once at startup
+    /// (`acquire_index_lock_at_startup`) and never flips — kept as an
+    /// `AtomicBool` because the actor and backfill threads share it. Read
+    /// through [`McpServer::is_primary`].
     is_primary: Arc<AtomicBool>,
     /// Held lock file handle — on Unix, flock is released when this is dropped.
-    /// Behind a mutex because promotion installs it after construction.
+    /// 4.1: behind a mutex only for `Arc` sharing — the role is installed at
+    /// construction and never changes afterwards.
     _index_lock: Arc<Mutex<Option<std::fs::File>>>,
-    /// Read-write DB handle opened at promotion time. `None` for an instance
-    /// that was primary from the start (its `db` is already read-write) and for
-    /// a secondary that never won the lock. See [`McpServer::write_db`].
-    promoted_db: Arc<Mutex<Option<Database>>>,
-    /// Last secondary → primary re-acquisition attempt (throttle anchor).
-    last_promotion_attempt: Mutex<std::time::Instant>,
-    /// Last MCP request arrival (idle-demotion heartbeat). Updated at the top
-    /// of `handle_message`; read by the idle-demotion checker (see `idle.rs`).
-    last_request_at: Arc<Mutex<std::time::Instant>>,
     /// Freshness/debounce timings (see [`TimingConfig`]).
     pub(super) timing: TimingConfig,
     /// Max files re-indexed per result-set refresh (see
@@ -550,26 +527,16 @@ pub struct McpServer {
 
 /// A database handle valid for WRITES.
 ///
-/// For an instance that was primary from the start this is just `&self.db`. An
-/// instance promoted from secondary keeps `db` read-only — SQLite cannot
-/// re-flag an already-open connection — and writes through the read-write
-/// connection opened at promotion. Both live in this process, so the read-only
-/// handle sees the writer's commits through WAL.
-pub(super) enum WriteDb<'a> {
-    Startup(&'a Database),
-    Promoted(MutexGuard<'a, Option<Database>>),
-}
+/// 4.1: with the secondary→primary promotion chain retired, the write role is
+/// decided at startup and never changes, so this is always the
+/// construction-time read-write `db` (see [`McpServer::write_db`]). Kept as a
+/// named handle so write paths state that intent at the call site.
+pub(super) struct WriteDb<'a>(&'a Database);
 
 impl std::ops::Deref for WriteDb<'_> {
     type Target = Database;
     fn deref(&self) -> &Database {
-        match self {
-            WriteDb::Startup(db) => db,
-            // Only ever constructed from a `Some`; see `McpServer::write_db`.
-            WriteDb::Promoted(guard) => guard
-                .as_ref()
-                .expect("promoted write handle is present by construction"),
-        }
+        self.0
     }
 }
 
@@ -677,9 +644,6 @@ impl McpServer {
             metrics: Mutex::new(super::metrics::SessionMetrics::new()),
             is_primary: is_primary_flag,
             _index_lock: Arc::new(Mutex::new(index_lock)),
-            promoted_db: Arc::new(Mutex::new(None)),
-            last_promotion_attempt: Mutex::new(std::time::Instant::now()),
-            last_request_at: Arc::new(Mutex::new(std::time::Instant::now())),
             timing: TimingConfig::default(),
             result_refresh_budget: crate::indexer::resync::resync_budget(),
         })
@@ -691,18 +655,10 @@ impl McpServer {
     }
 
     /// Handle to use for WRITES (indexing, repair, rebuild). See [`WriteDb`].
-    ///
-    /// Callers must bind the result to a local before using it across more than
-    /// one expression, and must not call `write_db()` again while that local is
-    /// alive — the promoted variant holds a non-reentrant mutex.
+    /// 4.1: always the construction-time read-write `db` — the write role is
+    /// fixed at startup and no longer changes.
     pub(super) fn write_db(&self) -> WriteDb<'_> {
-        let guard = lock_or_recover(&self.promoted_db, "promoted_db");
-        if guard.is_some() {
-            WriteDb::Promoted(guard)
-        } else {
-            drop(guard);
-            WriteDb::Startup(&self.db)
-        }
+        WriteDb(&self.db)
     }
 
     /// Whether this instance may write to the index: it holds the write role, and
@@ -711,76 +667,6 @@ impl McpServer {
     /// rebuild the index while this server runs.
     pub(super) fn may_write_index(&self) -> bool {
         self.is_primary() && self.write_db().newer_index_version().is_none()
-    }
-
-    /// Re-attempt the index lock from a secondary instance, throttled.
-    ///
-    /// `try_acquire_index_lock` used to run exactly once, in the constructor, so
-    /// a secondary stayed read-only for its entire process lifetime: once the
-    /// primary exited, the session answered every query from a frozen index for
-    /// the rest of the session, with no upper bound and — on the success path —
-    /// no disclosure at all (only "not found" errors carry the secondary hint).
-    /// Running here bounds that to `timing.promotion_retry` while keeping the
-    /// common case (primary alive) to one throttled `flock` probe rather than
-    /// one per tool call.
-    ///
-    /// Returns true when this call won the lock and the instance is now primary.
-    fn try_promote_to_primary(&self) -> bool {
-        let Some(root) = self.project_root.clone() else {
-            return false;
-        };
-        {
-            let mut last = lock_or_recover(&self.last_promotion_attempt, "last_promotion_attempt");
-            if last.elapsed() < self.timing.promotion_retry {
-                return false;
-            }
-            *last = std::time::Instant::now();
-        }
-        let db_dir = root.join(CODE_GRAPH_DIR);
-        let Some(lock) = try_acquire_index_lock(&db_dir) else {
-            return false;
-        };
-        // Writes need their own read-write connection: `self.db` was opened
-        // read-only and stays the read path for the rest of the session.
-        // 3.4: legal writer path — flock promotion grants the writer role.
-        let write_db = match Database::open_with_vec(&db_dir.join("index.db")) {
-            Ok(db) => db,
-            Err(e) => {
-                // Dropping `lock` releases the flock, so the next live primary
-                // (or the next attempt) can take it.
-                tracing::warn!(
-                    "Won the index lock but could not open the DB read-write ({}) — staying secondary",
-                    e
-                );
-                return false;
-            }
-        };
-        // The lock is free because the old primary exited — possibly a newer
-        // binary's server that rebuilt the index. Promoting would start the
-        // startup repair and embedding, which write; stay a reader instead.
-        if let Some(newer) = write_db.newer_index_version() {
-            tracing::warn!(
-                "Won the index lock, but the index was built by a newer code-graph (v{} > v{}) — staying secondary",
-                newer,
-                crate::domain::INDEX_VERSION
-            );
-            return false;
-        }
-        *lock_or_recover(&self.promoted_db, "promoted_db") = Some(write_db);
-        *lock_or_recover(&self._index_lock, "index_lock") = Some(lock);
-        self.is_primary.store(true, Ordering::Release);
-        // The index we inherited is as stale as the moment the old primary died;
-        // arm the owed flag so the caller's very next step is an authoritative
-        // merkle rescan rather than a debounced one.
-        self.indexing
-            .pending_incremental
-            .store(true, Ordering::Release);
-        tracing::info!(
-            "Acquired the index lock — promoted from secondary to primary; \
-             indexing and file watching are now active."
-        );
-        self.start_post_index_services(&root);
-        true
     }
 
     /// 3.5: the actor's first-build step — install a snapshot for `project_root`
@@ -862,9 +748,6 @@ impl McpServer {
             metrics: Mutex::new(super::metrics::SessionMetrics::new()),
             is_primary: Arc::new(AtomicBool::new(true)),
             _index_lock: Arc::new(Mutex::new(None)),
-            promoted_db: Arc::new(Mutex::new(None)),
-            last_promotion_attempt: Mutex::new(std::time::Instant::now()),
-            last_request_at: Arc::new(Mutex::new(std::time::Instant::now())),
             timing: TimingConfig::for_tests(),
             result_refresh_budget: crate::indexer::resync::RESYNC_BUDGET,
         }
@@ -906,9 +789,6 @@ impl McpServer {
             metrics: Mutex::new(super::metrics::SessionMetrics::new()),
             is_primary: Arc::new(AtomicBool::new(true)),
             _index_lock: Arc::new(Mutex::new(None)),
-            promoted_db: Arc::new(Mutex::new(None)),
-            last_promotion_attempt: Mutex::new(std::time::Instant::now()),
-            last_request_at: Arc::new(Mutex::new(std::time::Instant::now())),
             timing: TimingConfig::for_tests(),
             result_refresh_budget: crate::indexer::resync::RESYNC_BUDGET,
         }
@@ -1619,10 +1499,10 @@ impl McpServer {
             None => return Ok(()),
         };
 
-        // Secondary instances: re-attempt the lock (throttled) before settling for
-        // read-only. Winning it falls through to the primary path below, which the
-        // promotion armed `pending_incremental` for.
-        if !self.is_primary() && !self.try_promote_to_primary() {
+        // Secondary instances (role fixed at startup by 4.1): settle for
+        // read-only. No promotion — the previous primary's exit leaves this
+        // instance secondary until it restarts.
+        if !self.is_primary() {
             let is_indexed = *lock_or_recover(&self.indexed, "indexed");
             if !is_indexed {
                 let has_data = queries::get_index_status(self.db.conn(), false)
@@ -1711,7 +1591,6 @@ impl McpServer {
                 // Skip inline embedding for full index (too slow), background thread handles it
                 run_full_index(&write_db, &project_root, None, Some(&progress_cb))?
             };
-            drop(write_db);
             *lock_or_recover(&self.last_index_stats, "last_index_stats") = result.stats;
             *lock_or_recover(&self.indexed, "indexed") = true;
             // Invalidate caches after re-index
@@ -1813,14 +1692,6 @@ impl McpServer {
         };
 
         let result = {
-            // `write_db()` is `self.db` for a normal primary and the read-write
-            // handle opened at promotion for an instance that started as a
-            // secondary — `self.db` is read-only in that case and every write
-            // below would fail with SQLITE_READONLY. Scoped to this block so the
-            // handle (lock order 7) is released before the bookkeeping locks
-            // (2/3/5) below, which is the ordering the type's doc comment forbids
-            // inverting. It is also why the caller must not already hold one: the
-            // promoted variant's mutex is not reentrant.
             let write_db = self.write_db();
             let tx = write_db.conn().unchecked_transaction()?;
             tx.execute("DELETE FROM files", [])?; // CASCADE nodes→edges→node_vectors
@@ -1892,17 +1763,6 @@ impl McpServer {
         } else {
             run_incremental_index_cached(&write_db, project_root, model, cache.as_ref(), None)
         };
-        // Release the promoted-DB handle BEFORE any of the bookkeeping locks
-        // below. `write_db()` may hold the `promoted_db` mutex (level 7 in this
-        // type's lock ordering) and every lock touched from here down —
-        // `dir_cache`/`last_index_stats` (3), `indexed` (2), the two caches (5) —
-        // sits ABOVE it in that order. Holding 7 while taking 5 is the ordering
-        // the doc comment exists to forbid; it survived because the stdio loop is
-        // single-threaded today, which is precisely the assumption the ordering is
-        // written to outlive (2026-08-16 audit §四). Nothing below needs the
-        // handle: the FK-recovery arm re-acquires it explicitly once the
-        // lower-order locks are released again.
-        drop(write_db);
         match outcome {
             Ok((result, new_cache)) => {
                 if result.files_indexed > 0 {
@@ -2035,10 +1895,6 @@ impl McpServer {
     }
 
     pub fn handle_message(&self, line: &str) -> Result<Option<String>> {
-        // Idle-demotion heartbeat: any inbound request (even a notification)
-        // proves the host session is alive, keeping this instance's primary
-        // claim meaningful. See `idle.rs`.
-        *lock_or_recover(&self.last_request_at, "last_request_at") = std::time::Instant::now();
         let req: JsonRpcRequest = match serde_json::from_str(line) {
             Ok(req) => req,
             // Deserialization failed. Fall back to a loose re-parse so we can tell
