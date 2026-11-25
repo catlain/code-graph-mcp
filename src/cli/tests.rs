@@ -2563,6 +2563,7 @@ fn rebuild_index_refuses_while_another_process_holds_the_index_lock() {
             no_embed: true,
             force: false,
             json: false,
+            project_root: None,
         },
     )
     .expect_err("a held index lock must block the rename");
@@ -2597,6 +2598,7 @@ fn rebuild_index_quiet_still_detects_the_lock() {
             no_embed: true,
             force: false,
             json: false,
+            project_root: None,
         },
     )
     .expect_err("--quiet must silence output, not the check");
@@ -2620,6 +2622,7 @@ fn rebuild_index_force_proceeds_despite_the_lock() {
             no_embed: true,
             force: true,
             json: false,
+            project_root: None,
         },
     )
     .expect("--force must override the refusal");
@@ -2827,6 +2830,7 @@ fn rebuild_index_proceeds_when_no_one_holds_the_lock() {
             no_embed: true,
             force: false,
             json: false,
+            project_root: None,
         },
     )
     .expect("an unlocked index must rebuild without --force");
@@ -2976,6 +2980,7 @@ fn a_second_rebuild_refuses_while_the_first_holds_the_lock() {
             no_embed: true,
             force: false,
             json: false,
+            project_root: None,
         },
     )
     .expect_err("rebuild #2 must refuse while #1 holds the lock");
@@ -3160,6 +3165,7 @@ fn destructive_commands_refuse_a_symlinked_data_dir_before_touching_anything() {
                     no_embed: true,
                     force: false,
                     json: false,
+                    project_root: None,
                 },
             ),
         }
