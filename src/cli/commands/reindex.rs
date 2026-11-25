@@ -57,8 +57,19 @@ pub fn cmd_reindex(project_root: &Path, args: ReindexArgs) -> Result<()> {
         // BEFORE the removal so a refusal leaves the index untouched.
         index_lock = lock_index_for_replace(&cg_dir, args.force)?;
         // Remove just index.db + WAL files; leave usage.jsonl etc. intact.
-        for name in ["index.db", "index.db-wal", "index.db-shm"] {
-            let _ = std::fs::remove_file(cg_dir.join(name));
+        // Sidecars first, strictly: with index.db gone but a stale -wal that
+        // refused to go, the next open replays that WAL onto the fresh index.
+        // Only once they are gone is unlinking the main file safe.
+        let db_path = cg_dir.join("index.db");
+        crate::cli::index_ops::remove_sidecars_or_fail(&db_path)?;
+        if let Err(e) = std::fs::remove_file(&db_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                anyhow::bail!(
+                    "{} could not be removed — another process holds it open ({e}). \
+                     Nothing was replaced; close that process or retry once it is done.",
+                    db_path.display()
+                );
+            }
         }
     }
 

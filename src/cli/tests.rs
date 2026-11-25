@@ -2660,6 +2660,154 @@ fn reindex_from_snapshot_refuses_while_locked_and_keeps_the_index() {
     );
 }
 
+/// Windows-only sibling of the lock refusals, at the level of the removal
+/// itself: a sidecar another process holds without `FILE_SHARE_DELETE` (an
+/// antivirus after an on-close scan) refuses to go, and that refusal has to
+/// reach the caller. It used to be a `let _ =`.
+#[cfg(windows)]
+#[test]
+fn remove_sidecars_or_fail_refuses_only_while_the_file_is_held() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("index.db");
+    let wal = crate::cli::index_ops::db_sidecar(&db_path, "-wal");
+    let shm = crate::cli::index_ops::db_sidecar(&db_path, "-shm");
+    crate::cli::index_ops::remove_sidecars_or_fail(&db_path)
+        .expect("no sidecars at all is success");
+    std::fs::write(&wal, b"stale wal").unwrap();
+    std::fs::write(&shm, b"stale wal-index").unwrap();
+    // SQLite opens its files without FILE_SHARE_DELETE; deny it to everyone else.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&wal)
+        .unwrap();
+
+    let err = crate::cli::index_ops::remove_sidecars_or_fail(&db_path)
+        .expect_err("a held sidecar must refuse");
+    assert!(
+        err.to_string().contains("holds it open"),
+        "the refusal must name the cause: {err}"
+    );
+    assert!(wal.exists(), "a refused removal leaves the sidecar where it is");
+
+    // Negative control: release it and the same call goes through.
+    drop(held);
+    crate::cli::index_ops::remove_sidecars_or_fail(&db_path)
+        .expect("a released sidecar is removed");
+    assert!(!wal.exists() && !shm.exists());
+}
+
+/// The swap that matters: `rebuild-index` must not rename the fresh index over
+/// the old one while a stale WAL is still beside it, or SQLite replays that WAL
+/// onto the new file on the next open. The removal used to be a `let _ =`.
+#[cfg(windows)]
+#[test]
+fn rebuild_index_keeps_the_old_index_while_a_stale_wal_is_held() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("proj");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.ts"), b"export const a = 1;\n").unwrap();
+    let cg = root.join(CODE_GRAPH_DIR);
+    std::fs::create_dir(&cg).unwrap();
+    let db_path = cg.join("index.db");
+    const OLD: &[u8] = b"the old index, still in place";
+    std::fs::write(&db_path, OLD).unwrap();
+    let wal = crate::cli::index_ops::db_sidecar(&db_path, "-wal");
+    std::fs::write(&wal, b"stale wal").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&wal)
+        .unwrap();
+    let args = || RebuildIndexArgs {
+        confirm: true,
+        quiet: true,
+        no_embed: true,
+        force: false,
+        json: false,
+        project_root: None,
+    };
+
+    let err = cmd_rebuild_index(&root, args())
+        .expect_err("a sidecar that will not go must stop the swap");
+    assert!(
+        err.to_string().contains("holds it open"),
+        "the refusal must name the cause: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&db_path).unwrap(),
+        OLD,
+        "the old index must not be swapped out"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&cg)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("index.db.rebuild-")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "a refused rebuild must clean its temp files: {leftovers:?}"
+    );
+
+    // Negative control: release the sidecar and the same call goes through.
+    drop(held);
+    cmd_rebuild_index(&root, args()).expect("a released sidecar must not block the rebuild");
+    assert_ne!(
+        std::fs::read(&db_path).unwrap(),
+        OLD,
+        "the rebuild must have replaced the index"
+    );
+}
+
+/// Same invariant on the `reindex --from-snapshot` path, which unlinks the
+/// main file instead of renaming over it: the sidecars go first or not at
+/// all, so a refusal leaves `index.db` exactly as it was.
+#[cfg(windows)]
+#[test]
+fn reindex_from_snapshot_refuses_while_a_stale_sidecar_is_held() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("proj");
+    std::fs::create_dir(&root).unwrap();
+    let cg = root.join(CODE_GRAPH_DIR);
+    std::fs::create_dir(&cg).unwrap();
+    let db_path = cg.join("index.db");
+    std::fs::write(&db_path, b"the old index").unwrap();
+    let shm = crate::cli::index_ops::db_sidecar(&db_path, "-shm");
+    std::fs::write(&shm, b"stale wal-index").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&shm)
+        .unwrap();
+
+    let err = cmd_reindex(
+        &root,
+        ReindexArgs {
+            from_snapshot: true,
+            no_embed: true,
+            force: false,
+            json: false,
+        },
+    )
+    .expect_err("a sidecar that will not go must stop the unlink");
+    assert!(
+        err.to_string().contains("holds it open"),
+        "the refusal must name the cause: {err}"
+    );
+    assert!(
+        db_path.exists(),
+        "the refusal must come BEFORE index.db is unlinked"
+    );
+    drop(held);
+}
+
 /// Negative control: with no lock held, the same call goes through. Without
 /// it, a guard that refused unconditionally would pass every test above.
 #[cfg(unix)]

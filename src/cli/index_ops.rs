@@ -551,6 +551,34 @@ pub(crate) fn db_sidecar(db_path: &Path, suffix: &str) -> std::path::PathBuf {
 /// Drop the existing index.db (plus WAL/SHM) and trigger a full rebuild via
 /// `cmd_incremental_index` (which auto-detects the missing DB and does a full
 /// index). Mirrors MCP `rebuild_index` tool semantics.
+/// Remove `db_path`'s `-wal`/`-shm` sidecars, or refuse — never let the caller
+/// swap or recreate the main file while a stale sidecar survives.
+///
+/// A leftover WAL is not a harmless stray: SQLite replays it onto whatever file
+/// carries the main name next, so `rebuild-index` would hand the fresh index a
+/// corrupting WAL and `reindex --from-snapshot` a stale one. Both used to
+/// discard the removal's error. The error is not hypothetical on Windows: a
+/// process holding a sidecar without `FILE_SHARE_DELETE` — an antivirus keeping
+/// the handle after an on-close scan (measured here with Kaspersky) — fails the
+/// removal with a sharing violation for as long as it holds it. Refusing keeps
+/// the existing index intact; a retry once the file is released goes through.
+/// A sidecar that is already gone is success.
+pub(crate) fn remove_sidecars_or_fail(db_path: &Path) -> Result<()> {
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = db_sidecar(db_path, suffix);
+        if let Err(e) = std::fs::remove_file(&sidecar) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                anyhow::bail!(
+                    "{} could not be removed — another process holds it open ({e}). \
+                     Nothing was replaced; close that process or retry once it is done.",
+                    sidecar.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `rebuild-index` arguments (clap-migrated, audit #4).
 #[derive(Parser, Debug)]
 #[command(
@@ -673,7 +701,12 @@ pub fn cmd_rebuild_index(project_root: &Path, args: RebuildIndexArgs) -> Result<
     // index.db-wal would be (wrongly) replayed by SQLite onto the NEW index.db.
     // The old WAL is discardable here — we're replacing the whole index. A reader
     // in the sub-millisecond gap sees the old index.db (a valid, complete file).
-    remove_all(&[db_sidecar(&db_path, "-wal"), db_sidecar(&db_path, "-shm")]);
+    // Strictly: a sidecar that refuses to go stops the swap here, or the rename
+    // would set up exactly the replay described above.
+    if let Err(e) = remove_sidecars_or_fail(&db_path) {
+        remove_all(&temp_files);
+        return Err(e);
+    }
 
     // Atomic swap (temp and index.db share .code-graph/ → POSIX rename is atomic).
     std::fs::rename(&temp_path, &db_path)?;
