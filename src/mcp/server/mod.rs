@@ -4,9 +4,11 @@
 // stays `pub(super)`.
 pub(crate) mod helpers;
 mod query_ctx;
+mod stale_signal;
 mod tools;
 
-pub(crate) use query_ctx::{QueryCtx, StaleSignal};
+pub(crate) use query_ctx::QueryCtx;
+pub(crate) use stale_signal::StaleSignal;
 
 use helpers::*;
 
@@ -38,6 +40,7 @@ mod idle;
 use actor::ActorHandle;
 use freshness::{
     collect_result_paths, input_candidates, FreshnessDisclosure, RESULT_REFRESH_TOOLS,
+    SYMBOL_ADDRESSING_TOOLS,
 };
 
 pub const INSTRUCTIONS_QUIET: &str = "code-graph-mcp ready: `code-graph-mcp callgraph X` / `impact X` / `affected <files>` / `refs X` / `show X` / `overview <dir>`; all commands: `code-graph-mcp --help`.";
@@ -1550,23 +1553,6 @@ impl McpServer {
         }
     }
 
-    /// Try fuzzy name resolution: returns the unique match, multiple suggestions, or nothing.
-    ///
-    /// Exact-name matches take precedence over substring matches. Without this,
-    /// `find_functions_by_fuzzy_name("handle_tool")` would return the exact
-    /// `handle_tool` alongside substring matches like `handle_tools_list` and
-    /// trigger false "ambiguous" reports in find_references/impact_analysis.
-    /// Delegates to `crate::resolve::resolve_fuzzy` — the CLI runs the same code.
-    /// Only the suggestion rendering differs, and that goes through
-    /// `candidates_to_json`, which is what made `resolve.rs`'s "Single-sourced"
-    /// promise true rather than aspirational (the two inline `json!` blocks this
-    /// replaces were hand-copies of it).
-    pub(super) fn resolve_fuzzy_name(&self, name: &str) -> Result<FuzzyResolution> {
-        // (2.2) real implementation moved to QueryCtx (pure read: conn only);
-        // this wrapper serves find_references until 2.4 moves it too.
-        self.query_ctx()?.resolve_fuzzy_name(name)
-    }
-
     pub fn db(&self) -> &Database {
         &self.db
     }
@@ -2761,6 +2747,12 @@ impl McpServer {
         // writes (D1 — the query never waits, the write does).
         let _dispatch = self.actor.enter_query();
 
+        // One QueryCtx for the whole dispatch: the pure-read routes below and
+        // the stale-signal read in the node-id hint both go through it, so
+        // `QueryCtx::stale` has exactly one consumer shape (dispatch), not one
+        // per handler.
+        let q = self.query_ctx()?;
+
         // Freshness is detected here, once, for every tool that has a stake in
         // it — in the handlers it was three copies of the same call, each with
         // its own idea of the path.
@@ -2778,20 +2770,20 @@ impl McpServer {
 
         let value = match name {
             "semantic_code_search" => self.tool_semantic_search(args),
-            "get_call_graph" => self.query_ctx()?.tool_get_call_graph(args),
-            "find_http_route" | "trace_http_chain" => self.query_ctx()?.tool_trace_http_chain(args),
+            "get_call_graph" => q.tool_get_call_graph(args),
+            "find_http_route" | "trace_http_chain" => q.tool_trace_http_chain(args),
             "get_ast_node" | "read_snippet" => self.tool_get_ast_node(args, &stale_inputs),
             "start_watch" => self.tool_start_watch(),
             "stop_watch" => self.tool_stop_watch(),
             "get_index_status" => self.tool_get_index_status(),
             "rebuild_index" => self.tool_rebuild_index(args),
-            "module_overview" => self.query_ctx()?.tool_module_overview(args),
-            "dependency_graph" => self.query_ctx()?.tool_dependency_graph(args),
+            "module_overview" => q.tool_module_overview(args),
+            "dependency_graph" => q.tool_dependency_graph(args),
             "find_similar_code" => self.tool_find_similar_code(args),
-            "project_map" => self.query_ctx()?.tool_project_map(args),
-            "ast_search" => self.query_ctx()?.tool_ast_search(args),
-            "find_references" => self.tool_find_references(args),
-            "find_dead_code" => self.query_ctx()?.tool_find_dead_code(args),
+            "project_map" => q.tool_project_map(args),
+            "ast_search" => q.tool_ast_search(args),
+            "find_references" => q.tool_find_references(args),
+            "find_dead_code" => q.tool_find_dead_code(args),
             _ => Err(anyhow!("Unknown tool: {}", name)),
         }?;
 
@@ -2802,7 +2794,31 @@ impl McpServer {
             collect_result_paths(&value, &mut paths);
             disclosure.merge(self.queue_result_freshness(&paths, &mut handled));
         }
-        Ok(disclosure.attach(value))
+        let mut value = disclosure.attach(value);
+
+        // (2.4) node-id cross-generation hint. The symbol-addressing tools
+        // answer by ids minted by an earlier snapshot: when this call queued a
+        // refresh for a stale file, or a queued refresh from an earlier call is
+        // still unapplied (`q.stale`), the id may resolve to a different symbol
+        // — or none — once the actor catches up. One top-level key, underscore
+        // prefixed so BTreeMap sorting keeps it ahead of the 20KB read cut.
+        if SYMBOL_ADDRESSING_TOOLS.contains(&name)
+            && args.get("node_id").is_some_and(serde_json::Value::is_i64)
+            && (!stale_inputs.is_empty() || q.stale.is_stale())
+        {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "_node_id_stale_hint".into(),
+                    serde_json::json!(
+                        "this node_id was minted by a pre-edit snapshot; a re-index \
+                         is queued for file(s) this call touched, so the id may \
+                         resolve to a different symbol or none once applied — \
+                         re-resolve with symbol_name + file_path"
+                    ),
+                );
+            }
+        }
+        Ok(value)
     }
 }
 
@@ -2828,3 +2844,5 @@ impl Drop for McpServer {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_hint;

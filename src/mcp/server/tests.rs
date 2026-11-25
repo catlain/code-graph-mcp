@@ -8,7 +8,7 @@
     use crate::storage::queries::{upsert_file, FileRecord};
     use tempfile::TempDir;
 
-    fn tool_call_json(tool_name: &str, args: serde_json::Value) -> String {
+    pub(super) fn tool_call_json(tool_name: &str, args: serde_json::Value) -> String {
         json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -21,7 +21,7 @@
         .to_string()
     }
 
-    fn parse_tool_result(response: &Option<String>) -> serde_json::Value {
+    pub(super) fn parse_tool_result(response: &Option<String>) -> serde_json::Value {
         let resp = response.as_ref().unwrap();
         let parsed: serde_json::Value = serde_json::from_str(resp).unwrap();
         let text = parsed["result"]["content"][0]["text"].as_str().unwrap();
@@ -4048,7 +4048,7 @@ app.post('/api/login', handleLogin);
     /// result-set refresh: no watcher exists, and the no-watcher debounce is
     /// closed. This is the production shape of FRS-2 — a watcher IS active there,
     /// but its event for the edit has not been delivered yet.
-    fn close_other_freshness_paths(server: &mut McpServer) {
+    pub(super) fn close_other_freshness_paths(server: &mut McpServer) {
         assert!(
             !server.is_watching(),
             "precondition: no watcher in this test"

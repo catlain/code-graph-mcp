@@ -3,7 +3,11 @@
 
 use super::super::*;
 
-impl McpServer {
+impl QueryCtx {
+    // (2.4) moved from `impl McpServer` — 2.3b deleted the in-body sync
+    // refresh, which left this pure-read: db conn + project_root, nothing
+    // else. The node_id cross-generation hint is attached at dispatch
+    // (SYMBOL_ADDRESSING_TOOLS), not here — disclosures stay in one place.
     pub(in crate::mcp::server) fn tool_find_references(
         &self,
         args: &serde_json::Value,
@@ -67,7 +71,7 @@ impl McpServer {
         // dotted name nothing is qualified-named is its last part (D#435).
         let selection = match symbol_name_arg {
             Some(name) if node_id.is_none() => {
-                match crate::resolve::select_symbol(self.db.conn(), name, file_path)? {
+                match crate::resolve::select_symbol(self.conn(), name, file_path)? {
                     Ok(selection) => Some(selection),
                     Err(crate::resolve::SymbolSelectionError::Ambiguous(cands)) => {
                         return Ok(crate::resolve::ambiguity_response(name, &cands));
@@ -99,7 +103,7 @@ impl McpServer {
             // Unjoined lookup on purpose: a node whose `files` row is missing
             // still answers here (see the batching note further down), and the
             // joined variant would turn it into an error.
-            let node = queries::get_node_by_id(self.db.conn(), nid)?
+            let node = queries::get_node_by_id(self.conn(), nid)?
                 .ok_or_else(|| anyhow!("node_id {} not found in index", nid))?;
             (vec![nid], node.name)
         } else if selection
@@ -109,7 +113,7 @@ impl McpServer {
             let symbol_name = symbol_name_arg.unwrap();
             (
                 crate::resolve::selectable_qualified_definitions(
-                    self.db.conn(),
+                    self.conn(),
                     symbol_name,
                     file_path,
                 )?
@@ -121,7 +125,7 @@ impl McpServer {
         } else if let Some(fp) = file_path {
             let symbol_name = symbol_name_arg.unwrap();
             // Specific file: find the symbol in that file
-            let nodes = queries::get_nodes_by_file_path(self.db.conn(), fp)?;
+            let nodes = queries::get_nodes_by_file_path(self.conn(), fp)?;
             let matching: Vec<i64> = nodes
                 .iter()
                 .filter(|n| {
@@ -132,7 +136,7 @@ impl McpServer {
             if matching.is_empty() {
                 // Worded as `get_call_graph` words it, with the files that do
                 // define the symbol (D#274).
-                let miss = crate::resolve::file_selector_miss(self.db.conn(), symbol_name, fp)?;
+                let miss = crate::resolve::file_selector_miss(self.conn(), symbol_name, fp)?;
                 return Err(anyhow!(miss.message(symbol_name, fp)));
             }
             // Multi-def in same file — report ambiguity with node_ids and start_lines
@@ -173,22 +177,21 @@ impl McpServer {
             // itself: `find_references Flask` refused over flask's README h1
             // while CLI `refs` answered (E2E 2026-10-16 round 2). The fuzzy
             // step is for a name no row has.
-            if let Some(cands) = crate::resolve::detect_ambiguity(self.db.conn(), symbol_name)? {
+            if let Some(cands) = crate::resolve::detect_ambiguity(self.conn(), symbol_name)? {
                 return Ok(crate::resolve::ambiguity_response(symbol_name, &cands));
             }
-            let fuzzy = if !crate::resolve::preferred_definitions(self.db.conn(), symbol_name)?
-                .is_empty()
-            {
-                FuzzyResolution::Unique(symbol_name.to_string())
-            } else if !queries::get_node_ids_by_name(self.db.conn(), symbol_name)?.is_empty() {
-                // Test code or `<external>` alone: the `NotFound` arm answers.
-                FuzzyResolution::NotFound
-            } else {
-                self.resolve_fuzzy_name(symbol_name)?
-            };
+            let fuzzy =
+                if !crate::resolve::preferred_definitions(self.conn(), symbol_name)?.is_empty() {
+                    FuzzyResolution::Unique(symbol_name.to_string())
+                } else if !queries::get_node_ids_by_name(self.conn(), symbol_name)?.is_empty() {
+                    // Test code or `<external>` alone: the `NotFound` arm answers.
+                    FuzzyResolution::NotFound
+                } else {
+                    self.resolve_fuzzy_name(symbol_name)?
+                };
             match fuzzy {
                 FuzzyResolution::Unique(resolved_name) => {
-                    let all_nodes = queries::get_node_ids_by_name(self.db.conn(), &resolved_name)?;
+                    let all_nodes = queries::get_node_ids_by_name(self.conn(), &resolved_name)?;
                     let total = all_nodes.len();
                     let (prod, filtered): (Vec<_>, Vec<_>) = all_nodes
                         .into_iter()
@@ -222,7 +225,7 @@ impl McpServer {
                     // No definition outside test code. Querying without the
                     // test filter tells "truly absent" from an import's name
                     // and from a name test code defines.
-                    let unfiltered = queries::get_node_ids_by_name(self.db.conn(), symbol_name)?;
+                    let unfiltered = queries::get_node_ids_by_name(self.conn(), symbol_name)?;
                     // `<external>` sentinels are no definition (that is
                     // deliberate — symbol *resolution* must keep preferring a
                     // project symbol over an imported std name), so an
@@ -237,7 +240,7 @@ impl McpServer {
                         .into_iter()
                         .partition(|(_, fp)| fp == crate::domain::EXTERNAL_FILE_PATH);
                     let test_defs = if external.is_empty() && !testish.is_empty() {
-                        crate::resolve::test_code_definitions(self.db.conn(), symbol_name)?
+                        crate::resolve::test_code_definitions(self.conn(), symbol_name)?
                     } else {
                         Vec::new()
                     };
@@ -318,7 +321,7 @@ impl McpServer {
         // was expressed in terms of the output format. Rows first, rendering
         // after.
         let rollup = crate::resolve::rollup_incoming_references(
-            self.db.conn(),
+            self.conn(),
             &target_ids,
             relation_filter,
             min_confidence,
@@ -396,8 +399,7 @@ impl McpServer {
         // an unjoined `get_node_by_id`, the fuzzy arm a deliberate LEFT JOIN), and
         // the first version of this batching reinstated the bug it was fixing
         // (pre-ship review 2026-09-07).
-        let target_types: Vec<String> =
-            queries::get_node_types_by_ids(self.db.conn(), &target_ids)?;
+        let target_types: Vec<String> = queries::get_node_types_by_ids(self.conn(), &target_ids)?;
         let is_type_def = target_types
             .iter()
             .any(|t| type_kinds.contains(&t.as_str()));

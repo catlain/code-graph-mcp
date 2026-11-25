@@ -66,6 +66,15 @@ pub(super) const RESULT_REFRESH_TOOLS: &[&str] = &[
 /// node, so that file is an input candidate too.
 pub(super) const NODE_FILE_TOOLS: &[&str] = &["get_ast_node", "read_snippet", "find_references"];
 
+/// The symbol-addressing tools that answer by `node_id` — an id minted by an
+/// earlier snapshot. When the files behind such a call go stale (this round's
+/// classification, or the actor's still-unapplied queue), dispatch attaches
+/// `_node_id_stale_hint` so the caller knows the id may cross a re-index
+/// generation instead of silently trusting a pre-edit id (2.4, R4/S3: a hint,
+/// not a dual-phase refresh protocol).
+pub(super) const SYMBOL_ADDRESSING_TOOLS: &[&str] =
+    &["get_ast_node", "find_references", "get_call_graph"];
+
 #[cfg(test)]
 mod tests;
 

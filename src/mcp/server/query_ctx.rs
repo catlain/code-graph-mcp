@@ -22,12 +22,12 @@
 //! so tools answer exactly as they did before the split.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
 use rusqlite::Connection;
 
+use super::stale_signal::StaleSignal;
 use super::{CacheState, FuzzyResolution, McpServer, CODE_GRAPH_DIR};
 use crate::storage::db::Database;
 
@@ -46,72 +46,6 @@ pub(super) const INPUT_REFRESH_TOOLS: &[(&str, &str)] = &[
     ("find_references", "file_path"),
 ];
 
-/// Freshness signal shared between query contexts and the project actor.
-/// `stale` is the verdict the 2.4/4.2 disclosure reads — "an answer from this
-/// snapshot may predate a change on disk": a refresh is queued or in flight,
-/// or staleness was detected that no writer took. `pending` counts the files
-/// handed to the actor and not yet applied, so a query that sees it non-zero
-/// knows a write is under way without waiting for it (D1).
-pub(crate) struct StaleSignal {
-    stale: AtomicBool,
-    /// Files queued for the actor and not yet applied.
-    pending: AtomicUsize,
-}
-
-impl StaleSignal {
-    pub(crate) fn new() -> Self {
-        Self {
-            stale: AtomicBool::new(false),
-            pending: AtomicUsize::new(0),
-        }
-    }
-
-    /// Whether an answer from the current snapshot may predate a write.
-    #[allow(dead_code)] // consulted from 2.4 (`_index_stale` disclosure)
-    pub(crate) fn is_stale(&self) -> bool {
-        self.stale.load(Ordering::Acquire)
-    }
-
-    /// Files handed to the actor and not applied yet. `wait_idle` polls this.
-    pub(crate) fn pending(&self) -> usize {
-        self.pending.load(Ordering::Acquire)
-    }
-
-    /// The query side classified `n` files stale and queued them.
-    pub(crate) fn queued(&self, n: usize) {
-        self.pending.fetch_add(n, Ordering::AcqRel);
-        self.stale.store(true, Ordering::Release);
-    }
-
-    /// The actor finished (applied, skipped or failed) `n` files. When nothing
-    /// is left in flight the flag comes down — unless the caller follows with
-    /// [`Self::mark_unqueued`], which is how a skipped or failed batch keeps
-    /// the snapshot marked while it is not current.
-    pub(crate) fn applied(&self, n: usize) {
-        let left = self
-            .pending
-            .fetch_sub(n, Ordering::AcqRel)
-            .saturating_sub(n);
-        if left == 0 {
-            self.stale.store(false, Ordering::Release);
-        }
-    }
-
-    /// Staleness that no writer will act on — a read-only instance, a full
-    /// queue, or an apply that was skipped or failed. Stays set until the next
-    /// successful apply; the next query still classifies those files
-    /// `Reindex`, so the queue self-heals on use.
-    pub(crate) fn mark_unqueued(&self) {
-        self.stale.store(true, Ordering::Release);
-    }
-}
-
-impl Default for StaleSignal {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Everything a pure-read tool touches. Handlers live in
 /// `impl QueryCtx` blocks in `tools/*.rs`; dispatch builds one via
 /// [`McpServer::query_ctx`] per call site.
@@ -125,9 +59,9 @@ pub(crate) struct QueryCtx {
     /// Keyed per project once C3's multi-project daemon lands (task 3.2);
     /// single-project keys are correct today.
     pub(crate) cache: Arc<CacheState>,
-    /// Freshness signal — armed by the project actor (2.3), read by the 2.4
-    /// `_index_stale` disclosure.
-    #[allow(dead_code)] // consulted from 2.4 (stale disclosure)
+    /// Freshness signal — armed by the project actor (2.3), read by dispatch
+    /// for the node-id cross-generation hint (2.4) and the `_index_stale`
+    /// trio (4.2).
     pub(crate) stale: Arc<StaleSignal>,
 }
 
@@ -143,8 +77,7 @@ impl QueryCtx {
 impl QueryCtx {
     /// Resolve a bare symbol spelling to its canonical indexed form (fuzzy
     /// match). Pure read (conn only) — moved here from McpServer in 2.2;
-    /// the server keeps a transitional wrapper for find_references until
-    /// 2.4 brings it onto QueryCtx as well.
+    /// find_references followed in 2.4, so the server-side wrapper is gone.
     pub(super) fn resolve_fuzzy_name(&self, name: &str) -> Result<FuzzyResolution> {
         Ok(match crate::resolve::resolve_fuzzy(self.db.conn(), name)? {
             crate::resolve::FuzzyResolution::Unique(n) => FuzzyResolution::Unique(n),
