@@ -2673,6 +2673,42 @@ impl McpServer {
         }
         let mut value = disclosure.attach(value);
 
+        // (4.2) The stale three-piece: top-level keys that always appear, so
+        // "absent" can never be read as "fresh" — missing ≠ fresh,
+        // unimplemented ≠ verified. `_index_stale` derives from the single
+        // signal source, the actor's event counter (no independent second
+        // source, per research/stale-field-spec.md); `_resolved_root` makes
+        // wrong-route fallbacks visible (a trust-withheld root override
+        // silently reverts the project root); the hint explains what a stale
+        // read means and appears only when stale (R4/S6: optional). The
+        // underscore prefix keeps BTreeMap sorting ahead of the 20KB read
+        // cut. CLI `--json` stays equivalent: the parity judge ignores
+        // `_index_*` / `_resolved_root`.
+        if let Some(obj) = value.as_object_mut() {
+            let stale = self.stale.is_stale();
+            obj.insert("_index_stale".to_string(), serde_json::Value::Bool(stale));
+            let resolved = self
+                .project_root
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            obj.insert(
+                "_resolved_root".to_string(),
+                serde_json::Value::String(resolved),
+            );
+            if stale {
+                obj.insert(
+                    "_index_stale_hint".to_string(),
+                    serde_json::Value::String(
+                        "the index is behind the disk: a queued refresh is still \
+                         applying in the background; this answer comes from an older \
+                         snapshot — call again to read the refreshed index"
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+
         // (2.4) node-id cross-generation hint. The symbol-addressing tools
         // answer by ids minted by an earlier snapshot: when this call queued a
         // refresh for a stale file, or a queued refresh from an earlier call is

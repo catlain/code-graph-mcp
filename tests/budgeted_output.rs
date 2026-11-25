@@ -89,7 +89,8 @@ pub fn write_fixture(root: &Path) {
 fn index(root: &Path) {
     let db_dir = root.join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, root, None, None).unwrap();
 }
 
@@ -198,7 +199,28 @@ fn mcp(server: &code_graph_mcp::mcp::server::McpServer, tool: &str, args: Value)
         .as_str()
         .unwrap_or_else(|| panic!("{tool}: no text in {parsed}"))
         .to_string();
-    (serde_json::from_str(&text).unwrap(), text.len())
+    // (4.2) The stale three-piece keys are session-state disclosure, not
+    // answer payload: the budget prices exactly what it can cut, and the
+    // three-piece is the part it never cuts. Meter the payload without
+    // them, so a fixed disclosure prefix can never push a priced answer
+    // over its budget.
+    (
+        serde_json::from_str(&text).unwrap(),
+        answer_payload_bytes(&text),
+    )
+}
+
+/// Bytes of the answer as the budget prices it: the serialized form with
+/// the always-present session-state keys (`_index_stale`,
+/// `_resolved_root`, `_index_stale_hint`) removed.
+fn answer_payload_bytes(text: &str) -> usize {
+    let mut v: Value = serde_json::from_str(text).unwrap();
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("_index_stale");
+        obj.remove("_resolved_root");
+        obj.remove("_index_stale_hint");
+    }
+    serde_json::to_string(&v).unwrap().len()
 }
 
 fn base(name: &str) -> String {
@@ -243,7 +265,10 @@ fn strip_next_lines(out: &str) -> (String, Vec<String>) {
 /// (see `function_with_no_callers_at_all_is_unknown` in src/graph/impact.rs);
 /// and in the two `mcp_project_map*.json` baselines the `freshness` object,
 /// which counted files past the 32-file scan cap as changed on an untouched
-/// fixture (`stale_kept` 25 and 20; af1a9fb).
+/// fixture (`stale_kept` 25 and 20; af1a9fb); and in the same two baselines
+/// the `_index_stale` key (always `false` on an untouched fixture — the 4.2
+/// stale three-piece, whose `_resolved_root` is stripped from the comparison
+/// as the temp path it is).
 #[test]
 fn default_text_answers_are_the_old_bytes_plus_next_lines() {
     let p = fixture();
@@ -285,6 +310,14 @@ fn without_next(mut v: Value) -> (Value, Option<String>) {
         .as_object_mut()
         .and_then(|o| o.remove("next"))
         .and_then(|n| n.as_str().map(str::to_string));
+    // (4.2) `_resolved_root` carries the temp fixture path — session
+    // state, not answer content; it must not pin snapshots to a machine's
+    // TMP. The other two keys stay: `_index_stale` is stable on an
+    // untouched fixture and the snapshot records its presence as part of
+    // the answer contract.
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("_resolved_root");
+    }
     (v, next)
 }
 

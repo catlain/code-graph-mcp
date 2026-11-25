@@ -6505,3 +6505,114 @@ fn test_startup_run_after_a_build_that_created_the_index_is_incremental() {
     assert!(!result.was_full, "a full build over the index just built");
     assert_eq!(result.files_indexed, 0, "nothing changed since that build");
 }
+
+/// 4.2: the stale three-piece. `_index_stale` (bool) and `_resolved_root`
+/// (string) are top-level keys on every successful answer — missing ≠
+/// fresh, unimplemented ≠ verified. The signal source is the actor's event
+/// counter (one source, no independent second bool), the hint appears only
+/// while a queued refresh is still pending, and `_resolved_root` names the
+/// root the server actually resolved (wrong-route fallbacks become
+/// visible instead of silent).
+#[test]
+fn test_stale_three_piece_always_appears_and_tracks_the_actor() {
+    let project = TempDir::new().unwrap();
+    let file = project.path().join("a.rs");
+    std::fs::write(&file, "fn alpha() {}\n").unwrap();
+    let mut server = McpServer::new_test_with_project(project.path());
+    server.ensure_indexed().unwrap();
+
+    // Consume the gated backstop so the next edit queues instead of
+    // refreshing inline (the fixed three-call shape, see close_other_...).
+    close_other_freshness_paths(&mut server);
+    let (payload, _) = ast_search_first_line(&server, "alpha");
+    let obj = payload.as_object().unwrap();
+    assert!(obj.contains_key("_index_stale"), "{payload}");
+    assert_eq!(obj["_index_stale"], json!(false), "{payload}");
+    assert!(obj.contains_key("_resolved_root"), "{payload}");
+    assert_eq!(
+        obj["_resolved_root"].as_str().unwrap(),
+        project.path().display().to_string(),
+        "{payload}"
+    );
+    assert!(!obj.contains_key("_index_stale_hint"), "{payload}");
+
+    // Edit: the first call answers from the index it has with a queued
+    // refresh pending — the three-piece must say so.
+    std::fs::write(&file, "\n\n\nfn alpha() {}\n").unwrap();
+    let (payload, _) = ast_search_first_line(&server, "alpha");
+    assert_eq!(payload["_index_stale"], json!(true), "{payload}");
+    let hint = payload["_index_stale_hint"].as_str().unwrap_or("");
+    assert!(
+        hint.contains("call again"),
+        "the hint says what to do: {payload}"
+    );
+
+    // The actor applies what was queued; the next call reads fresh state.
+    assert!(
+        server.actor.wait_idle(std::time::Duration::from_secs(10)),
+        "the queued file is applied without another call"
+    );
+    let (payload, _) = ast_search_first_line(&server, "alpha");
+    assert_eq!(payload["_index_stale"], json!(false), "{payload}");
+    assert!(payload.get("_index_stale_hint").is_none(), "{payload}");
+}
+
+/// 4.2: the underscore prefix sorts the status keys to the front of the
+/// JSON object (BTreeMap order), ahead of any mid-output truncation. pi
+/// applies its own 20KB read cut to tool output; the fork's own budget
+/// layers (get_ast_node token budget, search sandbox tail) keep every
+/// single-tool answer well under that size, so the constructible
+/// equivalent of "an answer too big to fit" is a sandbox-truncated one
+/// (`_truncated: true` + `_array_truncations`). The mechanism the fixture
+/// must prove is ordering: the three-piece keys sit at the head of the
+/// serialized text, so any head-preserving cut keeps them. The assertion
+/// is therefore stricter than the 20KB scenario — the keys must land in
+/// the first 512 bytes, which any 20KB cut trivially preserves.
+#[test]
+fn test_stale_keys_survive_the_20kb_read_cut() {
+    let project = TempDir::new().unwrap();
+    let mut src = String::new();
+    for i in 0..300 {
+        src.push_str(&format!("fn sym_{:03}() {{}}\n", i));
+    }
+    let file = project.path().join("big.rs");
+    std::fs::write(&file, src).unwrap();
+    let mut server = McpServer::new_test_with_project(project.path());
+    server.ensure_indexed().unwrap();
+    close_other_freshness_paths(&mut server);
+
+    let req = tool_call_json("ast_search", json!({ "query": "sym", "limit": 300 }));
+    let resp = server.handle_message(&req).unwrap().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    let text = parsed["result"]["content"][0]["text"].as_str().unwrap();
+    let answer: serde_json::Value = serde_json::from_str(text).unwrap();
+    // Precondition: an oversized answer, in the constructible form — the
+    // sandbox tail cut the results array (kept 15 of 100), and the
+    // truncation markers prove the answer crossed a budget.
+    assert_eq!(
+        answer["_truncated"],
+        json!(true),
+        "a budget was crossed: {text}"
+    );
+    assert!(
+        answer
+            .get("_array_truncations")
+            .map(|t| t["results"]["original"].as_u64() > t["results"]["kept"].as_u64())
+            .unwrap_or(false),
+        "the results array was cut: {text}"
+    );
+    let head = &text[..text.len().min(512)];
+    assert!(
+        head.contains("_index_stale"),
+        "the cut keeps the status key"
+    );
+    assert!(
+        head.contains("_resolved_root"),
+        "the cut keeps the root key"
+    );
+    assert!(answer["_index_stale"] == json!(false), "fresh here: {text}");
+    assert!(
+        answer["_resolved_root"].as_str().unwrap().contains(".tmp"),
+        "resolved root is the project path: {text}"
+    );
+}
