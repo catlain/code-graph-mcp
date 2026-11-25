@@ -72,7 +72,7 @@ export class Logger {
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
     let db_path = db_dir.join("index.db");
-    let db = code_graph_mcp::storage::db::Database::open(&db_path).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_path).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     project
@@ -153,7 +153,8 @@ export function testValidate(): void {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -199,7 +200,8 @@ namespace DEQ.Tests {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, _, code) = run_cli(
@@ -263,7 +265,8 @@ fn setup_polyglot_affected_project() -> TempDir {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -407,7 +410,8 @@ fn test_cli_affected_truncated_depth_header_reports_shown_and_total() {
     }
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, _, code) = run_cli(&project, &["affected", "src/core.ts"]);
@@ -1034,7 +1038,9 @@ fn test_cli_health_check_files_excludes_external_pseudo_file() {
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
     {
-        let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+        let db =
+            code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+                .unwrap();
         code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
         // Self-check: the fixture must actually create the <external> pseudo-file,
         // else this test would pass even with the bug present.
@@ -1162,7 +1168,8 @@ fn setup_saturating_pool_project(distractors: usize) -> TempDir {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -1326,7 +1333,8 @@ fn test_cli_search_discloses_a_pool_emptied_by_noise() {
     std::fs::write(src.join("pool.ts"), &pool).unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, stderr, code) = run_cli(&project, &["search", "widgetzz", "--json"]);
@@ -3090,7 +3098,9 @@ fn test_cli_dead_code_marks_non_rust_candidates_experimental() {
         std::fs::write(project.path().join(file), body).unwrap();
         let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
         std::fs::create_dir_all(&db_dir).unwrap();
-        let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+        let db =
+            code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+                .unwrap();
         code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
         let (stdout, stderr, code) = run_cli(&project, &["dead-code", "--min-lines", "1"]);
         assert_eq!(code, 0, "{file}: {stderr}");
@@ -3654,7 +3664,8 @@ fn test_cli_refs_and_impact_leave_out_test_namesakes_of_a_production_name() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -3692,7 +3703,8 @@ fn test_cli_callgraph_on_an_import_only_name_says_it_is_external() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
     for name in ["datetime", "ssl", "zlib"] {
@@ -3920,7 +3932,8 @@ export class Beta {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     // Sanity: the fixture really does define both qualified methods.
@@ -4013,7 +4026,8 @@ fn test_cli_impact_json_reports_value_references() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -4050,7 +4064,8 @@ fn test_cli_impact_json_struct_returns_unknown_risk() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -4081,7 +4096,8 @@ fn test_cli_impact_json_route_handler_affected_routes() {
         "function logAccess(msg) { return msg; }\napp.get(\"/widgets\", (req, res) => { logAccess(\"hit\"); res.json([]); });\n").unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -4150,7 +4166,7 @@ pub fn make_them() {
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
     let db_path = db_dir.join("index.db");
-    let db = code_graph_mcp::storage::db::Database::open(&db_path).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_path).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -4173,7 +4189,8 @@ fn test_cli_python_overloads_answer_as_their_implementation() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     for cmd in ["callgraph", "impact", "refs"] {
         let (stdout, stderr, code) = run_cli(&project, &[cmd, "wrap"]);
@@ -4195,7 +4212,8 @@ fn setup_overflowing_overload_project() -> TempDir {
     std::fs::write(project.path().join("lib.rs"), src).unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -4303,7 +4321,8 @@ fn test_cli_ambiguity_stays_silent_when_it_hid_nothing() {
     std::fs::write(project.path().join("lib.rs"), src).unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (_, stderr, code) = run_cli(&project, &["callgraph", "build"]);
@@ -4442,7 +4461,8 @@ fn test_cli_callgraph_import_disambiguates_same_name() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -4510,7 +4530,8 @@ fn test_cli_callgraph_no_import_tie_keeps_both() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -4562,7 +4583,8 @@ fn test_cli_callgraph_prune_keeps_qualified_call_to_same_name() {
         "from db import save\nimport cache\n\ndef run():\n    save({\"id\": 1})\n    return cache.save({\"id\": 2})\n").unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -4616,7 +4638,8 @@ fn test_cli_callgraph_hides_ambiguous_fanout_by_default() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -4685,7 +4708,8 @@ fn test_cli_impact_folds_ambiguous_callers_but_discloses() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -4759,7 +4783,8 @@ fn test_cli_impact_discloses_transitive_ambiguous_callers() {
     std::fs::write(src.join("b.py"), "def caller_b():\n    return amb()\n").unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -5550,7 +5575,7 @@ fn test_cli_a_symbol_in_a_new_file_is_found_by_every_lookup() {
     // index the rest of the working tree.
     let project = fresh_project();
     run_cli(&project, &["show", "brandNewFn"]);
-    let db = code_graph_mcp::storage::db::Database::open(
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(
         &project.path().join(".code-graph").join("index.db"),
     )
     .unwrap();
@@ -5651,7 +5676,8 @@ test('adds', () => {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, stderr, code) = run_cli(&project, &["show", "addNumbers", "--impact", "--json"]);
@@ -5754,7 +5780,8 @@ fn test_cli_map_symbol_count_includes_constants() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, _, code) = run_cli(&project, &["map"]);
@@ -5853,7 +5880,8 @@ export class Widget {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, stderr, code) = run_cli(&project, &["overview", "src/", "--json"]);
@@ -6058,7 +6086,8 @@ export function siblingDead(a: number): number {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -6292,7 +6321,8 @@ fn test_cli_dead_code_hints_at_symbols_below_min_lines() {
     // `.git`, and the `incremental-index` CLI skips indexing without a git anchor.
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -6523,7 +6553,8 @@ export function side(): number { return middle(); }
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -6601,7 +6632,8 @@ fn test_cli_ast_search_excludes_module_external_and_test() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -6747,7 +6779,8 @@ pub fn setup_type_filter_drown_project() -> TempDir {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
     project
@@ -6910,7 +6943,8 @@ fn test_cli_trace_verb_matches_wildcard_method_routes() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, stderr, code) = run_cli(&project, &["trace", "GET /orders"]);
@@ -6948,7 +6982,8 @@ fn test_cli_trace_verb_matches_wildcard_method_routes() {
         "from flask import Flask\napp2 = Flask(__name__)\n\n@app2.route('/submit', methods=['POST'])\ndef submit():\n    return []\n",
     )
     .unwrap();
-    let db2 = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db2 = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_incremental_index(&db2, project.path(), None, None)
         .unwrap();
     let (_, _, code3) = run_cli(&project, &["trace", "GET /submit"]);
@@ -6979,7 +7014,8 @@ app.get('/widgets', (req, res) => {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     // --no-middleware isolates the recursive call chain (the surface MCP filters);
@@ -7057,7 +7093,8 @@ fn test_cli_worktree_reads_main_checkout_index() {
     // Index the MAIN checkout.
     let db_dir = main.join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, &main, None, None).unwrap();
     drop(db);
     // Linked worktree (its `.git` is a FILE pointing at main/.git/worktrees/<n>).
@@ -7111,7 +7148,8 @@ fn test_cli_deps_namespace_import_and_star_barrel() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -7179,7 +7217,8 @@ fn app() -> Router {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     // Same-file handler.
@@ -7233,7 +7272,8 @@ app.get('/widgets', widgetsHandler);
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -7334,7 +7374,8 @@ app.get('/widgets/bulk', widgetsHandler);
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -8034,7 +8075,8 @@ fn test_cli_search_limit_not_shrunk_by_test_filter() {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -8608,7 +8650,8 @@ fn test_cli_dead_code_below_threshold_json_discloses() {
         "def orphan1():\n    return 1\n\ndef used():\n    return 2\n\ndef caller():\n    return used()\n").unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -8661,7 +8704,8 @@ fn test_cli_cycles_truncation_discloses() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -8815,7 +8859,8 @@ fn test_cli_json_empty_centrality() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, _, code) = run_cli(&project, &["centrality", "--json"]);
@@ -8835,7 +8880,8 @@ fn test_cli_json_empty_map() {
     std::fs::create_dir_all(project.path().join("src")).unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, _, code) = run_cli(&project, &["map", "--json"]);
@@ -8920,7 +8966,8 @@ fn test_index_counts_parse_error_files() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     let result =
         code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     assert!(
@@ -8936,7 +8983,8 @@ fn test_index_clean_project_zero_parse_errors() {
     // with parse errors (guards against the counter firing on valid syntax).
     let project = setup_indexed_project();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     let result =
         code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     assert_eq!(
@@ -9084,7 +9132,8 @@ fn setup_tour_project() -> TempDir {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -9209,7 +9258,8 @@ export function alsoB(): number { return fromA(); }
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, stderr, code) = run_cli(&project, &["cycles", "--json"]);
@@ -9268,7 +9318,8 @@ export function doWork(): number { return helper(); }
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, stderr, code) = run_cli(&project, &["surprising", "--json"]);
@@ -9300,7 +9351,8 @@ fn test_cli_json_empty_surprising() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, _, code) = run_cli(&project, &["surprising", "--json"]);
@@ -9339,7 +9391,8 @@ export function fromB(): number { return fromA(); }
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, stderr, code) = run_cli(&project, &["report", "--json"]);
@@ -9603,7 +9656,8 @@ fn test_cli_worktree_reader_never_writes_worktree_content_into_main_index() {
     git(&["commit", "-qm", "init"], &main);
     let db_dir = main.join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, &main, None, None).unwrap();
     let baseline: Vec<(String, String)> = {
         let mut stmt = db
@@ -9839,7 +9893,8 @@ fn test_cli_json_error_path_outside_root_emits_error_object() {
     std::fs::write(src.join("a.ts"), "export function alpha() {}\n").unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
     for args in [
@@ -9871,7 +9926,8 @@ fn setup_tiny_indexed_project() -> TempDir {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
     project
@@ -10111,7 +10167,8 @@ fn test_cli_report_refreshes_dead_code_line_numbers_after_an_edit() {
     std::fs::write(src.join("a.ts"), orphan).unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -10233,7 +10290,8 @@ fn test_cli_show_context_lines_reads_the_indexed_checkout_not_the_worktree() {
     // reads fall back to this one (effective_read_root).
     let db_dir = main.join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, &main, None, None).unwrap();
     drop(db);
 
@@ -10335,7 +10393,8 @@ fn test_cli_deps_barrel_scan_reads_the_indexed_checkout_not_the_worktree() {
     git(&["commit", "-qm", "init"], &main);
     let db_dir = main.join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, &main, None, None).unwrap();
     drop(db);
 
@@ -10993,7 +11052,8 @@ function entry() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (out, _, code) = run_cli(&project, &["callgraph", "entry"]);
@@ -11039,7 +11099,8 @@ fn test_cli_report_dead_code_matches_the_dead_code_command() {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (dead_out, _, dead_code_status) = run_cli(&project, &["dead-code"]);
@@ -11078,7 +11139,8 @@ fn test_cli_trace_route_parsing_matches_mcp() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     // A non-method first token is part of the path, not a method filter.
@@ -11125,7 +11187,8 @@ fn test_cli_similar_discloses_noise_filtered_candidates() {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     let conn = db.conn();
     conn.execute_batch(&code_graph_mcp::storage::schema::create_vec_tables_sql())
@@ -11199,7 +11262,8 @@ fn similar_fixture(project: &TempDir, neighbours: &[(&str, f32)]) -> i64 {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     let conn = db.conn();
     conn.execute_batch(&code_graph_mcp::storage::schema::create_vec_tables_sql())
@@ -11349,7 +11413,8 @@ fn test_cli_similar_refuses_an_ambiguous_name_instead_of_picking_one() {
     std::fs::write(src.join("b.rs"), "pub fn twin() {}\n").unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -11441,7 +11506,8 @@ fn setup_refs_renumber_project() -> TempDir {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -11570,7 +11636,8 @@ fn refs_with_file_reports_same_file_multi_defs_as_ambiguous() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     // Precondition: the file really does hold two `dup` definitions, or the
@@ -11628,7 +11695,8 @@ fn setup_saturating_callers_project(callers: usize) -> TempDir {
     std::fs::write(src.join("lib.rs"), body).unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -11729,7 +11797,7 @@ fn break_node_lookup(project: &TempDir) {
         .path()
         .join(code_graph_mcp::domain::CODE_GRAPH_DIR)
         .join("index.db");
-    let db = code_graph_mcp::storage::db::Database::open(&db_path).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_path).unwrap();
     db.conn()
         .execute_batch(
             "ALTER TABLE nodes RENAME TO nodes_moved_by_test;\n\
@@ -11764,7 +11832,8 @@ fn grep_says_so_when_it_could_not_annotate_instead_of_looking_like_plain_grep() 
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -11844,7 +11913,8 @@ fn grep_stays_silent_about_annotations_it_did_not_lose() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -11981,7 +12051,8 @@ fn refs_with_file_re_gates_ambiguity_after_the_refresh() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     // …a second one appears on disk before the next query. The refresh `refs`
@@ -12041,7 +12112,7 @@ fn refs_by_node_id_keeps_its_id_when_the_target_has_no_file_row_to_re_resolve_by
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
     let db_path = db_dir.join("index.db");
-    let db = code_graph_mcp::storage::db::Database::open(&db_path).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_path).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -12069,7 +12140,7 @@ fn refs_by_node_id_keeps_its_id_when_the_target_has_no_file_row_to_re_resolve_by
 
     // Half one: orphan the TARGET only. `nodes` survives (foreign_keys off), so
     // the unjoined lookup still finds it and the joined one does not.
-    let db = code_graph_mcp::storage::db::Database::open(&db_path).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_path).unwrap();
     db.conn()
         .execute_batch("PRAGMA foreign_keys=OFF; DELETE FROM files WHERE path = 'a.rs';")
         .unwrap();
@@ -12124,7 +12195,8 @@ fn setup_two_file_qualified_project() -> TempDir {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -12256,7 +12328,8 @@ fn a_qualified_name_that_exists_only_in_a_test_file_still_answers_about_itself()
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     for cmd in ["refs", "callgraph", "impact"] {
@@ -12303,7 +12376,8 @@ fn a_production_definition_still_wins_over_a_test_namesake() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     // Two definitions of `Worker.run` exist, but only one is selectable without
@@ -12424,7 +12498,8 @@ fn the_qualified_path_still_discloses_the_callers_it_excluded() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let (stdout, stderr, code) = run_cli(&project, &["impact", "Base.helper", "--json"]);
@@ -12488,7 +12563,8 @@ fn a_gtest_case_does_not_shadow_the_method_it_tests() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     for cmd in ["refs", "callgraph", "impact"] {
@@ -12562,7 +12638,8 @@ fn a_markdown_heading_does_not_shadow_the_method_it_documents() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     for cmd in ["refs", "callgraph", "impact"] {
@@ -12638,7 +12715,8 @@ fn setup_node_id_project() -> TempDir {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -12871,7 +12949,8 @@ fn index_project(files: &[(&str, &str)]) -> TempDir {
     }
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -12882,7 +12961,7 @@ fn node_ids_in_file(project: &TempDir, file: &str, name: &str) -> Vec<i64> {
         .path()
         .join(code_graph_mcp::domain::CODE_GRAPH_DIR)
         .join("index.db");
-    let db = code_graph_mcp::storage::db::Database::open(&db_path).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_path).unwrap();
     let mut stmt = db
         .conn()
         .prepare(
@@ -13336,7 +13415,8 @@ fn setup_same_named_callers_project() -> TempDir {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
     project
@@ -13625,7 +13705,8 @@ fn test_cli_affected_finds_cpp_gtest_files() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -13686,7 +13767,8 @@ fn test_cli_a_readme_heading_does_not_make_a_code_symbol_ambiguous() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -13777,7 +13859,8 @@ fn test_cli_type_colon_colon_method_resolves_like_the_dotted_spelling() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -13832,7 +13915,8 @@ fn test_cli_a_symbol_answers_without_the_whitespace_around_it() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -13895,7 +13979,8 @@ fn test_cli_callgraph_answers_a_name_only_tests_define() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -13986,7 +14071,8 @@ fn test_cli_a_stored_colon_colon_name_is_not_rewritten() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -14018,7 +14104,8 @@ fn test_cli_the_dotted_to_bare_fallback_says_so() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -14067,7 +14154,8 @@ fn test_cli_a_constructor_does_not_make_its_class_ambiguous() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -14118,7 +14206,7 @@ fn test_cli_an_index_run_that_died_is_reported() {
     // "1" is the token an older binary wrote; any token with no live run holding
     // the lock is a run that died.
     {
-        let db = code_graph_mcp::storage::db::Database::open(&db_path).unwrap();
+        let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_path).unwrap();
         code_graph_mcp::storage::queries::set_meta(db.conn(), "index_run_in_flight", "1").unwrap();
     }
 
@@ -14175,7 +14263,8 @@ fn test_cli_impact_counts_only_excluded_callers_within_depth() {
     std::fs::write(src.join("b.py"), "def caller_b():\n    return amb()\n").unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db"))
+        .unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -14371,7 +14460,7 @@ fn hold_code_graph_lock(project: &TempDir, name: &str) -> std::fs::File {
 /// query command, whose own freshness pass would index the file itself.
 #[cfg(unix)]
 fn index_has_file(project: &TempDir, path: &str) -> bool {
-    let db = code_graph_mcp::storage::db::Database::open(
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(
         &project
             .path()
             .join(code_graph_mcp::domain::CODE_GRAPH_DIR)

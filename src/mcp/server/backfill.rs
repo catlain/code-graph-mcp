@@ -245,6 +245,8 @@ impl McpServer {
             // of pinning the floor and stranding every node until restart.
             None => return Ok(BackfillOutcome::NoModel),
         };
+        // 3.4: legal writer path — backfill appends fresh embeddings
+        // (drop stale + append for `unembedded`), an append-only write pass.
         let db = Database::open_with_vec(db_path)?;
         if !db.vec_enabled() {
             // Vectors disabled for the session — nothing is embeddable; treat as drained.

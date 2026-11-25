@@ -69,7 +69,7 @@ fn chain_builder_drops_intermediate_callers() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let callers = callers_of(&db, "create");
@@ -100,7 +100,7 @@ fn bare_name_qualifier_drops_phantom_callers_for_file_create() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let callers = callers_of(&db, "create");
@@ -130,7 +130,7 @@ fn path_qualifier_picks_module_specific_candidate() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     // snapshot::create gets the caller; builder::create does not.
@@ -179,7 +179,7 @@ fn self_method_within_impl_uses_correct_type() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let db_helper = callers_of_in_file(&db, "helper", "src/db.rs");
@@ -225,7 +225,7 @@ fn self_method_resolves_across_split_impl_blocks() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let helpers = callers_of_in_file(&db, "helper", "src/db_b.rs");
@@ -241,7 +241,7 @@ fn index_one_file(content: &str) -> (TempDir, Database) {
     write(tmp.path(), "src/lib.rs", content);
     let db_path = tmp.path().join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, tmp.path(), None, None).unwrap();
     (tmp, db)
 }
@@ -436,7 +436,7 @@ mod tests {
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
     assert_eq!(
         callers_of_in_file(&db, "ping", "src/conn.rs"),
@@ -475,7 +475,7 @@ fn an_inherent_self_call_reaches_a_module_the_layout_cannot_place() {
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
     assert_eq!(
         callers_of_in_file(&db, "m", "tests/common/mod.rs"),
@@ -524,7 +524,7 @@ impl List {
     write(root, "tests/t.rs", "mod common;\n");
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
     assert_eq!(
         callers_of_in_file(&db, "borrow", "tests/common/mod.rs"),
@@ -595,7 +595,7 @@ fn an_inherent_impl_defining_the_method_decides_despite_a_nested_namesake() {
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
     assert_eq!(call_lines(&db, "id"), vec![(4, 5)]);
 }
@@ -634,7 +634,7 @@ impl W for Cursor<u16> {
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
     assert_eq!(callers_of(&db, "flush"), Vec::<String>::new());
 }
@@ -722,7 +722,7 @@ impl Holder {
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
     assert_eq!(callers_of(&db, "clone"), Vec::<String>::new());
 }
@@ -775,7 +775,7 @@ fn a_buffered_typed_call_never_binds_what_its_type_rules_out() {
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
     assert_eq!(callers_of(&db, "poke"), Vec::<String>::new(), "full index");
     write(root, "src/c.rs", "pub fn unrelated() {}\n");
@@ -963,7 +963,7 @@ fn self_method_stays_in_its_own_crate() {
     write(root, "b/src/wheel.rs", &wheel("b"));
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let mut stmt = db
@@ -1028,7 +1028,7 @@ fn self_method_in_a_split_impl_stays_in_its_own_crate() {
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     assert_eq!(
@@ -1062,7 +1062,7 @@ fn self_call_still_reaches_an_inherent_method_that_outranks_the_files_trait_meth
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
     assert_eq!(
         callers_of_in_file(&db, "m", "src/more.rs"),
@@ -1105,7 +1105,7 @@ fn self_call_in_an_inherent_impl_never_leaves_its_crate() {
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
     assert_eq!(callers_of(&db, "default"), Vec::<String>::new());
 }
@@ -1144,7 +1144,7 @@ fn self_method_of_a_type_from_another_crate_still_binds() {
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     assert_eq!(callers_of(&db, "name"), vec!["Foo.show".to_string()]);
@@ -1167,7 +1167,7 @@ fn self_method_prefers_its_own_file_among_same_named_types_of_one_crate() {
     write(root, "src/mpsc.rs", receiver);
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     for file in ["src/broadcast.rs", "src/mpsc.rs"] {
@@ -1214,7 +1214,7 @@ fn trait_method_calling_its_types_inherent_namesake_binds_across_crates() {
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     assert_eq!(
@@ -1346,7 +1346,7 @@ impl W for Cursor<u16> {
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
     let line_of = |path: &str| -> Vec<i64> {
         let mut stmt = db
@@ -1436,7 +1436,7 @@ fn trait_impl_for_another_modules_type_is_not_sourced_at_this_files_namesake() {
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
     let n: i64 = db
         .conn()
@@ -1505,7 +1505,7 @@ fn non_rust_callgraph_unchanged() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let mut stmt = db
@@ -1554,7 +1554,7 @@ fn path_qualifier_resolves_single_file_rust_mod() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let callers = callers_of(&db, "helper_in_domain");
@@ -1591,7 +1591,7 @@ fn same_file_generic_impl_method_edges_dont_fan_out() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let mut stmt = db
@@ -1663,7 +1663,7 @@ fn path_qualifier_keeps_same_file_target() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let callers = callers_of(&db, "helper");
@@ -1703,7 +1703,7 @@ fn receiver_call_resolves_unique_method() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let callers = callers_of(&db, "unique_method");
@@ -1751,7 +1751,7 @@ fn receiver_call_resolves_method_not_free_function_same_name() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let method_callers = callers_of_in_file(&db, "validate", "src/req.rs");
@@ -1808,7 +1808,7 @@ fn receiver_call_with_ambiguous_method_name_stays_unresolved() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let callers = callers_of(&db, "ambiguous");
@@ -1856,7 +1856,7 @@ fn receiver_call_prefers_same_file_method_over_cross_file_ambiguity() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let a_callers = callers_of_in_file(&db, "process", "src/a.rs");
@@ -1909,7 +1909,7 @@ fn js_method_call_resolves_non_ecmascript_builtin_name() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     for (method, caller) in [
@@ -1957,7 +1957,7 @@ fn js_method_call_still_drops_real_ecmascript_builtin() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     for method in ["push", "get"] {
@@ -2008,7 +2008,7 @@ fn php_method_call_resolves_collection_verb_names() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     for (method, caller) in [
@@ -2078,7 +2078,7 @@ fn express_route_with_imported_handler_produces_routes_to_edge() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let routes = routes_to_handlers(&db);
@@ -2134,7 +2134,7 @@ def save(id, conflicts):
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     assert_eq!(
@@ -2188,7 +2188,7 @@ def run(x):
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     // Derived has no own `process`; it's inherited from Base. rtype=Derived
@@ -2236,7 +2236,7 @@ def save(writer: DataWriter, id, conflicts):
     );
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     assert_eq!(
@@ -2350,7 +2350,7 @@ class ProfileWriter:
     write(full_root, "writer.py", WRITER_SRC);
     let full_db_path = full_root.join(".code-graph/graph.db");
     fs::create_dir_all(full_db_path.parent().unwrap()).unwrap();
-    let full_db = Database::open(&full_db_path).unwrap();
+    let full_db = Database::open_nondestructive(&full_db_path).unwrap();
     run_full_index(&full_db, full_root, None, None).unwrap();
     let full_edges = persist_item_call_edges(&full_db);
 
@@ -2364,7 +2364,7 @@ class ProfileWriter:
     write(incr_root, "caller.py", CALLER_SRC);
     let incr_db_path = incr_root.join(".code-graph/graph.db");
     fs::create_dir_all(incr_db_path.parent().unwrap()).unwrap();
-    let incr_db = Database::open(&incr_db_path).unwrap();
+    let incr_db = Database::open_nondestructive(&incr_db_path).unwrap();
     run_incremental_index(&incr_db, incr_root, None, None).unwrap();
 
     write(incr_root, "writer.py", WRITER_SRC);
@@ -2435,7 +2435,7 @@ fn path_qualifier_strips_own_crate_name() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let grep_callers = callers_of(&db, "cmd_grep");
@@ -2481,7 +2481,7 @@ fn bare_crate_root_qualifier_does_not_fan_out_to_same_name_siblings() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     // The qualifier `demo` carries no module path, so it cannot choose between
@@ -2515,7 +2515,7 @@ fn bare_crate_root_qualifier_still_resolves_a_unique_target() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     let callers = callers_of(&db, "run");
@@ -2554,7 +2554,7 @@ fn crate_root_strip_does_not_fire_when_the_chain_as_written_matches() {
 
     let db_path = root.join(".code-graph/graph.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let db = Database::open(&db_path).unwrap();
+    let db = Database::open_nondestructive(&db_path).unwrap();
     run_full_index(&db, root, None, None).unwrap();
 
     assert!(

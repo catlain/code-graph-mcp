@@ -110,7 +110,11 @@ impl McpServer {
     pub(crate) fn query_ctx(&self) -> anyhow::Result<QueryCtx> {
         let db = match self.project_root.as_deref() {
             Some(root) => open_readonly_or_memory(root)?,
-            None => Database::open(Path::new(":memory:"))?,
+            // 3.4: the query layer constructs its scratch :memory: DB via the
+            // reader family — there is nothing to wipe, but keeping the
+            // constructor channel uniform blocks re-introducing the indexer
+            // open from a read context.
+            None => Database::open_nondestructive(Path::new(":memory:"))?,
         };
         Ok(QueryCtx {
             db,
@@ -129,6 +133,7 @@ fn open_readonly_or_memory(root: &Path) -> anyhow::Result<Database> {
         // Not indexed yet (e.g. skip_indexing on a fresh server): an
         // in-memory database with the full schema serves the same empty
         // answers the pre-split server did from its bootstrapped file.
-        Database::open(Path::new(":memory:"))
+        // 3.4: reader family — see query_ctx() above.
+        Database::open_nondestructive(Path::new(":memory:"))
     }
 }

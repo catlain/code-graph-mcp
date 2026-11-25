@@ -1580,7 +1580,7 @@ fn similar_noise_fixture() -> (TempDir, i64) {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     let conn = db.conn();
     // Created AFTER `Database::open`, which is what lets them survive its dim

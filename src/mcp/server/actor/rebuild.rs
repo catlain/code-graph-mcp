@@ -35,6 +35,8 @@ pub(super) fn rebuild_on_actor(
         anyhow::bail!("no longer primary — rebuild refused; retry on the primary instance");
     }
     if write_db.is_none() {
+        // 3.4: legal writer path — actor rebuild is the designated primary
+        // writer path for a full reindex.
         *write_db = Some(Database::open_with_vec(
             &root.join(CODE_GRAPH_DIR).join("index.db"),
         )?);

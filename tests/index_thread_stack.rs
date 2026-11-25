@@ -146,7 +146,7 @@ fn relation_walk_survives_depth_cap_in_the_parse_workers() {
     let calls = std::thread::Builder::new()
         .stack_size(INDEX_THREAD_STACK_SIZE)
         .spawn(move || {
-            let db = Database::open(&db_path).unwrap();
+            let db = Database::open_nondestructive(&db_path).unwrap();
             run_full_index(&db, &root, None, None).unwrap();
             db.conn()
                 .query_row(

@@ -54,13 +54,13 @@ fn build_snapshot_zst(src: &TempDir) -> std::path::PathBuf {
 }
 
 fn count_nodes(db_path: &std::path::Path) -> i64 {
-    let db = Database::open(db_path).unwrap();
+    let db = Database::open_nondestructive(db_path).unwrap();
     db.conn()
         .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
         .unwrap()
 }
 fn count_edges(db_path: &std::path::Path) -> i64 {
-    let db = Database::open(db_path).unwrap();
+    let db = Database::open_nondestructive(db_path).unwrap();
     db.conn()
         .query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))
         .unwrap()
@@ -123,7 +123,7 @@ fn snapshot_install_rejects_newer_schema() {
     snapshot::create(src.path(), &raw, false).unwrap();
 
     // Manually overwrite snapshot_schema_version to a number larger than our build
-    let db = Database::open(&raw).unwrap();
+    let db = Database::open_nondestructive(&raw).unwrap();
     db.conn()
         .execute(
             "UPDATE meta SET value = ?1 WHERE key = ?2",
@@ -206,7 +206,7 @@ fn snapshot_then_incremental_picks_up_drift() {
     let installed = target.path().join(".code-graph").join("index.db");
     let nodes_before = count_nodes(&installed);
 
-    let db = Database::open_with_vec(&installed).unwrap();
+    let db = Database::open_nondestructive_with_vec(&installed).unwrap();
     run_incremental_index(&db, target.path(), None, None).unwrap();
 
     let nodes_after = count_nodes(&installed);

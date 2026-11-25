@@ -316,6 +316,8 @@ pub fn try_install(url: &str, root: &Path) -> Result<String> {
         // to our own partial means no thread ever WAL-writes the shared file; the
         // atomic rename below is the sole operation on index.db.
         let commit = {
+            // 3.4: legal writer path — install commit writes snapshot meta into
+            // a private partial before the atomic rename.
             let db = Database::open(&db_partial)?;
             let conn = db.conn();
             super::meta::write_meta(conn, super::meta::META_SNAPSHOT_SOURCE_URL, url)?;
@@ -598,6 +600,8 @@ fn validate(db_path: &Path, root: &Path) -> Result<()> {
     use crate::storage::db::Database;
     use crate::storage::schema::SCHEMA_VERSION;
 
+    // 3.4: legal writer path — install validation opens the freshly promoted
+    // target; migration writes land on the install's own output.
     let db = Database::open(db_path).context("open snapshot for validation")?;
     let conn = db.conn();
 

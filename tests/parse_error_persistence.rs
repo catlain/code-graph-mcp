@@ -54,7 +54,7 @@ fn fixture() -> Fixture {
     let project = TempDir::new().unwrap();
     let db_dir = TempDir::new().unwrap();
     fs::create_dir_all(project.path().join("src")).unwrap();
-    let db = Database::open(&db_dir.path().join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.path().join("index.db")).unwrap();
     Fixture {
         project,
         _db_dir: db_dir,

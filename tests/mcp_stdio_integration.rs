@@ -145,7 +145,7 @@ path = "src/lib.rs"
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
     let db_path = db_dir.join("index.db");
-    let db = code_graph_mcp::storage::db::Database::open(&db_path).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_path).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -196,7 +196,7 @@ fn setup_ambiguous_fanout_project() -> TempDir {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -844,7 +844,7 @@ fn mcp_startup_embeds_without_any_tool_call() {
     // Precondition: the in-process index (built with model=None) has embeddable
     // nodes but zero vectors. Open with vec so node_vectors exists for polling.
     {
-        let db = Database::open_with_vec(&db_path).unwrap();
+        let db = Database::open_nondestructive_with_vec(&db_path).unwrap();
         let (with_vectors, total) = count_nodes_with_vectors(db.conn()).unwrap();
         assert!(
             total > 0,
@@ -867,7 +867,7 @@ fn mcp_startup_embeds_without_any_tool_call() {
     let start = Instant::now();
     while start.elapsed() < EMBED_POLL_BUDGET {
         std::thread::sleep(Duration::from_millis(500));
-        if let Ok(db) = Database::open_with_vec(&db_path) {
+        if let Ok(db) = Database::open_nondestructive_with_vec(&db_path) {
             if let Ok((with_vectors, _)) = count_nodes_with_vectors(db.conn()) {
                 embedded = with_vectors;
                 if embedded > 0 {
@@ -939,7 +939,7 @@ fn mcp_periodic_backfill_embeds_out_of_band_nodes() {
     let start = Instant::now();
     while start.elapsed() < EMBED_POLL_BUDGET {
         std::thread::sleep(Duration::from_millis(1000));
-        let db = match Database::open_with_vec(&db_path) {
+        let db = match Database::open_nondestructive_with_vec(&db_path) {
             Ok(d) => d,
             Err(_) => continue,
         };
@@ -962,7 +962,7 @@ fn mcp_periodic_backfill_embeds_out_of_band_nodes() {
     // watcher entirely out of the picture, so ONLY a DB-polling embedder can pick it up.
     {
         use code_graph_mcp::storage::queries::{insert_node, upsert_file, FileRecord, NodeRecord};
-        let db = Database::open_with_vec(&db_path).unwrap();
+        let db = Database::open_nondestructive_with_vec(&db_path).unwrap();
         let fid = upsert_file(
             db.conn(),
             &FileRecord {
@@ -986,7 +986,7 @@ fn mcp_periodic_backfill_embeds_out_of_band_nodes() {
     // Precondition: the new node is present but UNembedded — it raised the unembedded
     // count above the settled residue.
     {
-        let db = Database::open_with_vec(&db_path).unwrap();
+        let db = Database::open_nondestructive_with_vec(&db_path).unwrap();
         let unembedded = count_unembedded_nodes(db.conn()).unwrap();
         assert!(
             unembedded > settled_unembedded,
@@ -1001,7 +1001,7 @@ fn mcp_periodic_backfill_embeds_out_of_band_nodes() {
     let t = Instant::now();
     while t.elapsed() < EMBED_POLL_BUDGET {
         std::thread::sleep(Duration::from_millis(500));
-        if let Ok(db) = Database::open_with_vec(&db_path) {
+        if let Ok(db) = Database::open_nondestructive_with_vec(&db_path) {
             if let Ok((with_vectors, _)) = count_nodes_with_vectors(db.conn()) {
                 now_vectors = with_vectors;
                 if now_vectors > base_vectors {
@@ -1335,7 +1335,7 @@ fn setup_route_ambiguous_fanout_project() -> TempDir {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -1458,7 +1458,7 @@ fn mcp_find_references_answers_for_an_import_only_name() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -1580,7 +1580,7 @@ fn mcp_module_overview_rejects_drive_roots_but_not_colon_filenames() {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -1698,7 +1698,7 @@ fn mcp_doubled_separator_in_file_path_does_not_duplicate_the_index() {
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
     let db_path = db_dir.join("index.db");
-    let db = code_graph_mcp::storage::db::Database::open(&db_path).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_path).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -1797,7 +1797,7 @@ fn mcp_and_cli_ast_search_agree_on_a_type_filtered_query() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 

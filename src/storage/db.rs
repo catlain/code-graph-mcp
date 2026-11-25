@@ -49,11 +49,27 @@ pub struct Database {
 }
 
 impl Database {
-    pub fn open(path: &Path) -> Result<Self> {
+    /// INDEXER-ONLY (3.4 visibility contract): performs the destructive
+    /// `revalidate=true` path — the sub-header size guard wipes main+wal+shm,
+    /// the INDEX_VERSION sweep drops a version-lagging index, and a corruption
+    /// error deletes the triple and retries. Legal callers are exactly the
+    /// write paths that rebuild in the same breath: `open_db` (construction /
+    /// flock promotion / startup indexing / startup repair in mcp/server), the
+    /// actor writer (`apply_one`) and actor rebuild, unembedded backfill,
+    /// snapshot install/inspect staging, and the CLI anchors
+    /// (`index_full_at`, `cmd_incremental_index_opts`, `cmd_benchmark` — see
+    /// `tests/reader_nondestructive.rs::only_indexer_entry_points_use_the_destructive_constructor`).
+    /// In-crate readers must use the non-destructive family; out-of-crate
+    /// consumers (daemon query workers in C3) are compile-time blocked by
+    /// `pub(crate)`.
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         Self::open_impl(path, false, true)
     }
 
-    pub fn open_with_vec(path: &Path) -> Result<Self> {
+    /// INDEXER-ONLY (3.4 visibility contract): identical wipe semantics to
+    /// [`Database::open`] with the sqlite-vec tables enabled — same write-path
+    /// allowlist, same compile-time block for out-of-crate readers.
+    pub(crate) fn open_with_vec(path: &Path) -> Result<Self> {
         Self::open_impl(path, true, true)
     }
 

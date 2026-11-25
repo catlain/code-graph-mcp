@@ -123,6 +123,8 @@ fn apply_one(
         return;
     }
     if write_db.is_none() {
+        // 3.4: legal writer path — the actor lazily opens its write handle
+        // on the first queued mutation; writers rebuild in the same breath.
         match Database::open_with_vec(&root.join(CODE_GRAPH_DIR).join("index.db")) {
             Ok(db) => *write_db = Some(db),
             Err(e) => {

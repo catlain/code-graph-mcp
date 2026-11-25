@@ -28,7 +28,7 @@ fn bench_full_index(c: &mut Criterion) {
                     generate_test_files(tmp.path(), file_count);
                     let db_dir = tmp.path().join(".code-graph");
                     std::fs::create_dir_all(&db_dir).unwrap();
-                    let db = Database::open(&db_dir.join("index.db")).unwrap();
+                    let db = Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
                     (tmp, db)
                 },
                 |(_tmp, db)| {
@@ -45,7 +45,7 @@ fn bench_fts5_search(c: &mut Criterion) {
     generate_test_files(tmp.path(), 200);
     let db_dir = tmp.path().join(".code-graph");
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = Database::open(&db_dir.join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     pipeline::run_full_index(&db, tmp.path(), None, None).unwrap();
 
     let mut group = c.benchmark_group("search");
@@ -62,7 +62,7 @@ fn bench_call_graph(c: &mut Criterion) {
     generate_test_files(tmp.path(), 100);
     let db_dir = tmp.path().join(".code-graph");
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = Database::open(&db_dir.join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     pipeline::run_full_index(&db, tmp.path(), None, None).unwrap();
 
     let mut group = c.benchmark_group("graph");

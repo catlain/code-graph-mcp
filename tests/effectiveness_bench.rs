@@ -178,7 +178,7 @@ export function isValid(input: unknown): boolean {
     // Index using the library directly (avoids spawn overhead during setup).
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 

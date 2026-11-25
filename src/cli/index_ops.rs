@@ -199,6 +199,8 @@ fn index_full_at(
     // leaves `?? .code-graph/` for `git add -A` to commit (audit DB-4).
     crate::utils::gitignore::ensure_code_graph_dir_ignored(project_root);
     // Open with vec support so embeddings can be stored.
+    // 3.4: legal writer path — guarded allowlist anchor (reader_nondestructive:
+    // only_indexer_entry_points_use_the_destructive_constructor).
     let db = Database::open_with_vec(db_path)?;
     use crate::indexer::pipeline::run_full_index;
     let result = wrap_index_busy(run_full_index(&db, project_root, None, None))?;
@@ -510,6 +512,8 @@ pub fn cmd_incremental_index_opts(
     cleanup_legacy_db_files(&project_root.join(CODE_GRAPH_DIR));
 
     // Open with vec support so embeddings can be stored
+    // 3.4: legal writer path — guarded allowlist anchor (reader_nondestructive:
+    // only_indexer_entry_points_use_the_destructive_constructor).
     let db = Database::open_with_vec(&db_path)?;
 
     // Incremental index for the existing database.

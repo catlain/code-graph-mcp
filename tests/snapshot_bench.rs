@@ -62,7 +62,7 @@ fn build_medium_fixture(target_files: usize) -> TempDir {
 }
 
 fn count_nodes(db_path: &std::path::Path) -> i64 {
-    Database::open(db_path)
+    Database::open_nondestructive(db_path)
         .unwrap()
         .conn()
         .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
@@ -135,7 +135,7 @@ fn bench_node_count_parity_full_vs_snapshot() {
     let a = fixture.path().join(".code-graph_a");
     std::fs::create_dir_all(&a).unwrap();
     let db_a = a.join("index.db");
-    let dba = Database::open(&db_a).unwrap();
+    let dba = Database::open_nondestructive(&db_a).unwrap();
     run_full_index(&dba, fixture.path(), None, None).unwrap();
     drop(dba);
     let nodes_full = count_nodes(&db_a);

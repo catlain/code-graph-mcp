@@ -32,6 +32,8 @@ pub fn cmd_benchmark(project_root: &Path, args: BenchmarkArgs) -> Result<()> {
     eprintln!("[benchmark] Indexing {}...", project_root.display());
 
     // 1. Full index timing
+    // 3.4: legal writer path — guarded allowlist anchor (reader_nondestructive:
+    // only_indexer_entry_points_use_the_destructive_constructor).
     let bench_db = Database::open(&bench_db_path)?;
     let t_full = Instant::now();
     let result = run_full_index(&bench_db, project_root, None, None)?;

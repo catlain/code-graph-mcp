@@ -53,7 +53,7 @@ pub fn handle(x: i32) -> i32 { helper(x) }
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = Database::open(&db_dir.join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     (project, db)
 }
@@ -124,7 +124,7 @@ fn call_extraction_parity_across_every_call_capable_language() {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = Database::open(&db_dir.join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let by_lang = edge_counts(&db);
@@ -167,7 +167,7 @@ fn c_include_resolves_to_indexed_header_module() {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = Database::open(&db_dir.join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let conn = db.conn();
@@ -239,7 +239,7 @@ fn import_extraction_parity_across_full_languages() {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = Database::open(&db_dir.join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let by_lang = edge_counts(&db);
@@ -293,7 +293,7 @@ fn index_parity_fixture(files: &[(&str, &str)]) -> (TempDir, Database) {
     }
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = Database::open(&db_dir.join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     let result =
         code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     assert_eq!(
@@ -1082,7 +1082,7 @@ fn python_resolution_fixture() -> (TempDir, Database) {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = Database::open(&db_dir.join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     (project, db)
 }
@@ -1279,7 +1279,7 @@ fn python_resolution_converges_incrementally_to_a_rebuild() {
     let open_db = |root: &std::path::Path| {
         let dir = root.join(code_graph_mcp::domain::CODE_GRAPH_DIR);
         std::fs::create_dir_all(&dir).unwrap();
-        Database::open(&dir.join("index.db")).unwrap()
+        Database::open_nondestructive(&dir.join("index.db")).unwrap()
     };
 
     // Incremental: seed, index, add, index again.

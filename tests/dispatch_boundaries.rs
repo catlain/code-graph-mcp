@@ -64,7 +64,7 @@ fn indexed_fixture() -> TempDir {
     write_fixture(project.path());
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     project
 }
@@ -244,7 +244,7 @@ fn non_empty_results_are_byte_identical_to_before() {
     ];
     // Node ids depend on insertion order, not on this change: substitute the
     // live ones so the pin covers every other byte.
-    let db = code_graph_mcp::storage::db::Database::open(
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(
         &p.path()
             .join(code_graph_mcp::domain::CODE_GRAPH_DIR)
             .join("index.db"),
@@ -425,7 +425,7 @@ fn a_definition_in_an_unscanned_language_says_so() {
     .unwrap();
     let db_dir = p.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, p.path(), None, None).unwrap();
     let block = "  (no dynamic-dispatch site names 'cleanup' in the files scanned; not scanned: bash files)\n    next: code-graph-mcp grep -w -F cleanup\n";
     for cmd in ["callgraph", "refs", "impact"] {
@@ -508,7 +508,7 @@ fn main() {
     .unwrap();
     let db_dir = root.join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     std::fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, root, None, None).unwrap();
 
     for name in ["on_tick", "on_ping", "on_load", "persist", "flush", "keep"] {

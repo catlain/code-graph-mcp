@@ -18,7 +18,7 @@ fn zero_answer_call_sites() {
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
     let root = PathBuf::from(env("CG_D229_ROOT"));
     let names = std::fs::read_to_string(env("CG_D229_NAMES")).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(
         &root
             .join(code_graph_mcp::domain::CODE_GRAPH_DIR)
             .join("index.db"),

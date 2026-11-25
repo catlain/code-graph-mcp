@@ -101,7 +101,7 @@ fn unparsable_file_is_recorded_so_it_stops_lying_and_stops_rediffing() {
     )
     .unwrap();
 
-    let db = Database::open(&db_dir.path().join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.path().join("index.db")).unwrap();
     run_full_index(&db, project_dir.path(), None, None).unwrap();
 
     let (hash_before, nodes_before) = file_row(&db, "src/wide.ts")

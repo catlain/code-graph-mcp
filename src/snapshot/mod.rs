@@ -33,6 +33,7 @@ pub fn create(root: &Path, out: &Path, include_vec: bool) -> Result<()> {
 
     {
         let db = if include_vec {
+            // 3.4: legal writer path — snapshot build writes into a staging tempdir.
             Database::open_with_vec(&staging_db)?
         } else {
             Database::open(&staging_db)?
@@ -204,6 +205,8 @@ pub(crate) fn inspect_with_cap(file: &Path, cap: u64) -> Result<SnapshotMeta> {
         let tmp = tempfile::tempdir().context("inspect tempdir")?;
         let decompressed = tmp.path().join("snapshot.db");
         install::decompress_with_cap(file, &decompressed, cap).context("zstd decode")?;
+        // 3.4: legal writer-path use — opens a throwaway staging copy, never
+        // the user's file; the in-place arm below uses `open_readonly`.
         let opened = Database::open(&decompressed)?;
         _staging_dir = Some(tmp);
         opened
@@ -259,6 +262,8 @@ pub(crate) fn inspect_with_cap(file: &Path, cap: u64) -> Result<SnapshotMeta> {
             let tmp = tempfile::tempdir().context("inspect tempdir")?;
             let staged = tmp.path().join("snapshot.db");
             std::fs::copy(file, &staged).context("stage snapshot for inspect")?;
+            // 3.4: legal writer-path use — throwaway staging copy; the
+            // in-place arm uses `open_readonly`.
             let opened = Database::open(&staged)?;
             _staging_dir = Some(tmp);
             opened
@@ -313,6 +318,7 @@ pub(crate) fn inspect_with_cap(file: &Path, cap: u64) -> Result<SnapshotMeta> {
         let tmp = tempfile::tempdir().context("inspect tempdir")?;
         let staged = tmp.path().join("snapshot.db");
         std::fs::copy(file, &staged).context("stage snapshot for inspect")?;
+        // 3.4: legal writer-path use — throwaway staging copy, never the user's file.
         db = Database::open(&staged)?;
         _staging_dir = Some(tmp);
         probe = db.conn().query_row(META_PROBE, [], |r| r.get(0));

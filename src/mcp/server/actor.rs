@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 
 use crate::embedding::model::EmbeddingModel;
 
-use super::{CacheState, StaleSignal};
+use super::{CacheState, McpServer, StaleSignal};
 
 mod command;
 pub(super) use command::ActorCommand;
@@ -61,6 +61,10 @@ impl ActorHandle {
             return Self::detached(stale);
         };
         let (tx, rx) = sync_channel(QUEUE_CAPACITY);
+        // 3.5: the snapshot install is the actor's first-build step (see
+        // `install_snapshot_on_first_build` in mod.rs) — pre-thread, so that
+        // no descriptor can pin the pre-rename inode.
+        McpServer::install_snapshot_on_first_build(project_root, is_primary.as_ref());
         let last_batch_finished_ms = Arc::new(AtomicU64::new(0));
         let queries_in_flight = Arc::new(AtomicUsize::new(0));
         let thread = std::thread::Builder::new()

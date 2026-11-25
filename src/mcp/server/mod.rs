@@ -577,6 +577,8 @@ impl McpServer {
     fn open_db(db_path: &Path) -> Result<Database> {
         // Always open with vec support — model may be downloaded later (hot-loading)
         // and the background embedding thread needs vec tables to exist.
+        // 3.4: legal writer path — the server process is the primary writer
+        // from construction (from_project_root / first build).
         Database::open_with_vec(db_path)
     }
 
@@ -635,23 +637,17 @@ impl McpServer {
         let index_lock = acquire_index_lock_at_startup(&db_dir);
         let is_primary = index_lock.is_some();
 
-        // Install snapshot BEFORE opening self.db to avoid the POSIX inode-swap problem.
-        // POSIX rename(2) atomically replaces the file on disk, but any already-open
-        // file descriptor keeps pointing at the OLD inode. If we opened self.db first
-        // and then renamed the snapshot over index.db, self.db.conn() would silently see
-        // empty schema for the rest of the session. By installing here — before open —
-        // the connection we open below lands on the snapshot data directly.
-        if is_primary && !db_path.exists() {
-            Self::maybe_install_snapshot(project_root);
-        }
-
         let embedding_model = Arc::new(Mutex::new(EmbeddingModel::load()?));
-        let db = Self::open_db_for_role(&db_path, is_primary)?;
         let cache = Arc::new(CacheState::new());
         let stale = Arc::new(StaleSignal::new());
         // One flag for the server and its actor: the actor re-reads it per
         // command, so it must be the same atomics the demotion path flips.
         let is_primary_flag = Arc::new(AtomicBool::new(is_primary));
+        // 3.5: spawn BEFORE the read connection opens. The actor's first-build
+        // step is the snapshot install (inside `spawn`), which must land before
+        // any descriptor lands on index.db — POSIX rename swaps the inode, and a
+        // pre-install open would keep reading the old (empty) file for the whole
+        // session. With this order the connection below opens on installed data.
         let actor = ActorHandle::spawn(
             Some(project_root),
             Arc::clone(&is_primary_flag),
@@ -659,6 +655,7 @@ impl McpServer {
             Arc::clone(&cache),
             Arc::clone(&stale),
         );
+        let db = Self::open_db_for_role(&db_path, is_primary)?;
         Ok(Self {
             registry: ToolRegistry::new(),
             db,
@@ -745,6 +742,7 @@ impl McpServer {
         };
         // Writes need their own read-write connection: `self.db` was opened
         // read-only and stays the read path for the rest of the session.
+        // 3.4: legal writer path — flock promotion grants the writer role.
         let write_db = match Database::open_with_vec(&db_dir.join("index.db")) {
             Ok(db) => db,
             Err(e) => {
@@ -783,6 +781,25 @@ impl McpServer {
         );
         self.start_post_index_services(&root);
         true
+    }
+
+    /// 3.5: the actor's first-build step — install a snapshot for `project_root`
+    /// before ANY connection opens. Called from `ActorHandle::spawn` (pre-thread);
+    /// `from_project_root` spawns the actor before opening its read connection
+    /// for exactly this order: a pre-install descriptor pins the pre-rename
+    /// inode (POSIX) and would keep reading the old file for the whole session.
+    pub(in crate::mcp::server) fn install_snapshot_on_first_build(
+        project_root: Option<&Path>,
+        is_primary: &AtomicBool,
+    ) {
+        let Some(root) = project_root else { return };
+        if !is_primary.load(Ordering::Acquire) {
+            return;
+        }
+        if root.join(CODE_GRAPH_DIR).join("index.db").exists() {
+            return;
+        }
+        Self::maybe_install_snapshot(root);
     }
 
     /// Attempt to install a snapshot for `project_root` without logging (no `&self`).
@@ -1107,6 +1124,8 @@ impl McpServer {
                         },
                     );
 
+                    // 3.4: legal writer path — startup indexing rebuilds in
+                    // the same breath, so the destructive revalidate is safe.
                     let db = match Database::open_with_vec(&db_path) {
                         Ok(db) => db,
                         Err(e) => {
@@ -1279,7 +1298,9 @@ impl McpServer {
         if r.files_indexed > 0 {
             tracing::info!(
                 "Indexed {} files ({} nodes, {} edges).",
-                r.files_indexed, r.nodes_created, r.edges_created
+                r.files_indexed,
+                r.nodes_created,
+                r.edges_created
             );
         } else {
             tracing::info!("Index is up to date.");
@@ -1354,6 +1375,8 @@ impl McpServer {
         let db_path = project_root.join(CODE_GRAPH_DIR).join("index.db");
         std::thread::spawn(move || {
             let outcome = (|| -> Result<(usize, usize, usize, usize, usize)> {
+                // 3.4: legal writer path — startup repair rewrites repaired
+                // rows, a rebuild follows in the same breath.
                 let db = Database::open_with_vec(&db_path)?;
                 #[cfg(feature = "embed-model")]
                 let model = EmbeddingModel::load().ok().flatten();
@@ -1574,10 +1597,7 @@ impl McpServer {
     /// progress is a tracing::debug line; HTTP (C2) has no notification
     /// channel at all, so no production path ever reaches this tap.
     #[cfg(test)]
-    pub(crate) fn set_progress_tap(
-        &self,
-        tap: ProgressTap,
-    ) {
+    pub(crate) fn set_progress_tap(&self, tap: ProgressTap) {
         *lock_or_recover(&self.progress_tap, "progress_tap") = Some(tap);
     }
 
@@ -1781,7 +1801,12 @@ impl McpServer {
         // no channel); tracing-debug plus the cfg(test) tap for the
         // transaction-visibility tests that sample on every event.
         let progress_cb = |_phase: IndexPhase, current: usize, total: usize| {
-            tracing::debug!("[index-progress:{}] {}/{} files", progress_label, current, total);
+            tracing::debug!(
+                "[index-progress:{}] {}/{} files",
+                progress_label,
+                current,
+                total
+            );
             #[cfg(test)]
             self.tap_progress(progress_label, current, total);
         };

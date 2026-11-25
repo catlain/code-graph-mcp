@@ -1146,7 +1146,7 @@ fn test_e2e_prompts_get_unknown() {
 #[test]
 fn test_insert_node_cached_returns_same_as_insert_node() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let db = Database::open(&tmp.path().join("test.db")).unwrap();
+    let db = Database::open_nondestructive(&tmp.path().join("test.db")).unwrap();
 
     let file_id = upsert_file(
         db.conn(),
@@ -1189,7 +1189,7 @@ fn test_insert_node_cached_returns_same_as_insert_node() {
 #[test]
 fn test_insert_edge_cached_deduplicates() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let db = Database::open(&tmp.path().join("test.db")).unwrap();
+    let db = Database::open_nondestructive(&tmp.path().join("test.db")).unwrap();
 
     let file_id = upsert_file(
         db.conn(),
@@ -1267,7 +1267,7 @@ fn test_index_skips_unparseable_files_without_crashing() {
     )
     .unwrap();
 
-    let db = Database::open(&db_dir.path().join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.path().join("index.db")).unwrap();
     let result = run_full_index(&db, project_dir.path(), None, None).unwrap();
 
     // Bad file skipped, but good files indexed
@@ -1306,7 +1306,7 @@ fn test_full_index_covers_every_file_in_a_multi_file_project() {
         .unwrap();
     }
 
-    let db = Database::open(&db_dir.path().join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.path().join("index.db")).unwrap();
     let result = run_full_index(&db, project_dir.path(), None, None).unwrap();
 
     assert_eq!(result.files_indexed, 10);
@@ -1340,7 +1340,7 @@ function handleUserLogin(req: Request) {
     )
     .unwrap();
 
-    let db = Database::open(&db_dir.path().join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.path().join("index.db")).unwrap();
     run_full_index(&db, project_dir.path(), None, None).unwrap();
 
     // Searching for "validate" should find "validateAuthToken" via name_tokens splitting
@@ -1383,7 +1383,7 @@ function processOrder(order: Order): OrderResult {
     )
     .unwrap();
 
-    let db = Database::open(&db_dir.path().join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.path().join("index.db")).unwrap();
     run_full_index(&db, project_dir.path(), None, None).unwrap();
 
     // Search by return type should find functions returning that type
@@ -4008,7 +4008,7 @@ public:
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     fs::create_dir_all(&db_dir).unwrap();
-    let db = Database::open(&db_dir.join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     run_full_index(&db, project.path(), None, None).unwrap();
 
     // Classes from the .h header are extracted (were dropped when .h parsed as C).
@@ -4225,7 +4225,7 @@ fn test_find_references_type_note_survives_a_node_whose_file_row_is_gone() {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     let widget_id = code_graph_mcp::storage::queries::get_nodes_by_name(db.conn(), "Widget")
         .unwrap()
@@ -4257,7 +4257,7 @@ fn test_find_references_type_note_survives_a_node_whose_file_row_is_gone() {
 
     // Orphan the node: drop its `files` row, which is what a crashed session or
     // an external DB edit leaves behind.
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     db.conn()
         .execute_batch("PRAGMA foreign_keys=OFF; DELETE FROM files;")
         .unwrap();
@@ -4314,7 +4314,7 @@ fn deleting_a_file_refreshes_the_context_strings_of_its_callers() {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let caller_context = |db: &code_graph_mcp::storage::db::Database| -> String {
@@ -4377,7 +4377,7 @@ fn editing_a_callee_still_refreshes_its_callers_context_string() {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let ctx: String = db
@@ -4417,7 +4417,7 @@ fn the_query_time_refresh_also_treats_deletions_as_dirty() {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     fs::create_dir_all(&db_dir).unwrap();
-    let db = code_graph_mcp::storage::db::Database::open(&db_dir.join("index.db")).unwrap();
+    let db = code_graph_mcp::storage::db::Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
 
     let caller_context = || -> String {
@@ -4486,7 +4486,7 @@ fn cli_and_mcp_agree_on_one_qualified_symbol() {
 
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     fs::create_dir_all(&db_dir).unwrap();
-    let db = Database::open(&db_dir.join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
@@ -4583,7 +4583,7 @@ fn mcp_tools_agree_that_a_file_path_is_not_a_symbol() {
     .unwrap();
     let db_dir = project.path().join(code_graph_mcp::domain::CODE_GRAPH_DIR);
     fs::create_dir_all(&db_dir).unwrap();
-    let db = Database::open(&db_dir.join("index.db")).unwrap();
+    let db = Database::open_nondestructive(&db_dir.join("index.db")).unwrap();
     code_graph_mcp::indexer::pipeline::run_full_index(&db, project.path(), None, None).unwrap();
     drop(db);
 
