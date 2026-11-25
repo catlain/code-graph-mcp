@@ -42,6 +42,7 @@ pub use usage::*;
 /// `js_commands()` tables the doc alignment checks use.
 pub const SUBCOMMANDS: &[&str] = &[
     "serve",
+    "daemon",
     "grep",
     "search",
     "ast-search",

@@ -165,6 +165,13 @@ fn main() -> Result<()> {
             let serve_args = parse_args_json_aware::<code_graph_mcp::cli::ServeArgs>(&args);
             run_serve(serve_args.project_root)
         }
+        Some("daemon") => {
+            // HTTP transport (daemon-http-transport): fixed port, per-request
+            // root, no session state. Bind failure is terminal (stderr +
+            // non-zero exit) — never a silent port fallback.
+            let daemon_args = parse_args_json_aware::<code_graph_mcp::daemon::DaemonArgs>(&args);
+            code_graph_mcp::daemon::run(daemon_args)
+        }
         None => run_serve(None),
         Some("--help" | "-h" | "help") => {
             print_help();
@@ -609,6 +616,8 @@ fn print_help() {
     println!("    code-graph-mcp [COMMAND]\n");
     println!("COMMANDS:");
     println!("    serve               Start MCP JSON-RPC server on stdio (default)");
+    println!("    daemon [--port N]   Start the HTTP transport daemon on 127.0.0.1");
+    println!("                        (default port 7717; POST /mcp, GET /health)");
     println!("    grep <pattern> [path]");
     println!("                        AST-context grep (ripgrep + containing function/class)");
     println!("    search <query>      FTS5 text search by concept (CLI is FTS-only;");
@@ -673,9 +682,9 @@ fn print_help() {
     // JS command to `js_commands()` without editing this sentence leaves the
     // claim false. That is exactly what happened when `uninstall` landed, and
     // pre-tag review caught it.
-    println!("    --json              JSON output (every subcommand except serve, doctor,");
-    println!("                        adopt, unadopt, uninstall and snapshot — snapshot");
-    println!("                        inspect always prints JSON)");
+    println!("    --json              JSON output (every subcommand except serve, daemon,");
+    println!("                        doctor, adopt, unadopt, uninstall and snapshot —");
+    println!("                        snapshot inspect always prints JSON)");
     println!(
         "    --compact           Compact output (search, callgraph, map, overview, deps, refs)"
     );

@@ -169,6 +169,7 @@ src/
 ├── outcome.rs    # Retrieval-adoption metrics from session transcripts
 ├── budget.rs     # Output budgets (--budget / max_tokens): rank, shorten, drop, next step
 ├── cli/          # Every `code-graph-mcp <cmd>` subcommand (one file per command)
+├── daemon/       # HTTP transport daemon (`daemon [--port N]`: POST /mcp, GET /health)
 ├── mcp/          # MCP protocol layer (JSON-RPC, tool registry, server)
 │   └── server/   # McpServer with IndexingState + CacheState sub-structs
 ├── parser/       # Tree-sitter parsing, relation extraction, LanguageConfig dispatch
@@ -392,6 +393,7 @@ All tools are also available as CLI subcommands for shell scripts, hooks, and te
 | `unadopt` | — | Remove the steering block + detail doc |
 | `uninstall` | — | Full local teardown (statusline, hooks, cache). npm/npx installs only — a `cargo install` build prints where to get it |
 | `serve` | — | Start the MCP JSON-RPC server on stdio (the default with no subcommand) |
+| `daemon [--port N]` | — | Start the HTTP transport daemon on 127.0.0.1 (default port 7717; `POST /mcp`, `GET /health`, no session state; a busy port is an error, never a port switch) |
 
 Common options: `--json` (JSON output), `--compact` (compact output), `--limit N`, `--depth N`, `--file <path>`.
 

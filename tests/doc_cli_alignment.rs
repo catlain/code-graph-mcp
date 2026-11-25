@@ -35,13 +35,19 @@ use code_graph_mcp::outcome::OutcomeArgs;
 /// Flags valid on any command regardless of its Args struct: clap injects help,
 /// the top-level binary owns `--version`, and `--json` is documented as universal.
 const GLOBAL_FLAGS: &[&str] = &["--help", "-h", "--version", "-V", "--json"];
-
 /// Project types whose `buildTriggerRows` branch produces a distinct block: the
 /// default rows, the web `trace` row, and the frontend `refs` row (web-rs/py/go
 /// share web-node's row set). Scanning all three CLI-validates the variant rows,
 /// which `steering_block_drift_check` (generic-only) and `adopt.test.js` (literal
 /// snapshots) never do.
 const BLOCK_PROJECT_TYPES: &[&str] = &["generic", "web-node", "frontend"];
+
+/// Snapshot is named as an exception in the help text because `snapshot inspect`
+/// prints JSON unconditionally, so a `--json` flag there would be a no-op.
+/// `daemon` earns its exception differently: it is a long-running server with
+/// no one-shot stdout envelope, so there is no consumer surface for a `--json`
+/// flag to change.
+const NO_JSON_BY_DESIGN: &[&str] = &["snapshot", "daemon"];
 
 /// (documented CLI name) → its clap `Command`. Names/structs transcribed 1:1 from
 /// the `main.rs` subcommand dispatch. Adding a new documented subcommand means
@@ -76,6 +82,9 @@ fn clap_commands() -> Vec<(&'static str, clap::Command)> {
         ("reindex", cli::ReindexArgs::command()),
         ("snapshot", cli::SnapshotArgs::command()),
         ("outcome", OutcomeArgs::command()),
+        // daemon does not live in `cli::` (FORBIDDEN_EDGES: src/daemon must not
+        // borrow the CLI), so its Args struct is referenced from its own module.
+        ("daemon", code_graph_mcp::daemon::DaemonArgs::command()),
     ]
 }
 
@@ -195,8 +204,8 @@ fn every_clap_command_accepts_json() {
     // `snapshot` is named as an exception in the help text: `snapshot inspect`
     // prints JSON unconditionally, so a `--json` flag there would be a no-op.
     // This test found that on its first run, against a claim written one edit
-    // earlier — which is exactly the drift the guard is for.
-    const NO_JSON_BY_DESIGN: &[&str] = &["snapshot"];
+    // earlier — which is exactly the drift the guard is for. `daemon` joins the
+    // exception list at the top of this file (NO_JSON_BY_DESIGN).
     let missing: Vec<&str> = clap_commands()
         .into_iter()
         .filter(|(name, _)| !NO_JSON_BY_DESIGN.contains(name))

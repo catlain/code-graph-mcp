@@ -442,6 +442,13 @@ const FORBIDDEN_EDGES: &[(&str, &str, &str)] = &[
     ("src/resolve.rs", "mcp", "resolve is protocol-agnostic"),
     ("src/resolve.rs", "search", "resolve names symbols; ranking is a separate layer"),
     ("src/resolve.rs", "graph", "resolve names symbols; traversal is a separate layer"),
+    // daemon is an HTTP transport surface, peer of the stdio serve loop: it
+    // borrows mcp::server/protocol and utils, never the CLI.
+    (
+        "src/daemon",
+        "cli",
+        "daemon must not borrow CLI internals — it is a separate transport surface",
+    ),
     // NOT rows, and why: `resolve.rs → indexer` (query-time freshness calls
     // `ensure_file_indexed`), `search → indexer` (same), and
     // `sandbox → storage` (reads node rows to compress) are all LIVE and

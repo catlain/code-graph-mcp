@@ -1,5 +1,6 @@
 pub mod budget;
 pub mod cli;
+pub mod daemon;
 pub mod domain;
 pub mod embedding;
 pub mod graph;
