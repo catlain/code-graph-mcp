@@ -6616,3 +6616,64 @@ fn test_stale_keys_survive_the_20kb_read_cut() {
         "resolved root is the project path: {text}"
     );
 }
+
+/// 4.4: the stale three-piece is an answer contract. A rejected call
+/// (unknown tool, answered before dispatch by the 2.1 gate) is a tool
+/// error (`result.isError`), not an answer — its text must not carry the
+/// keys, or "absent ≠ fresh" would blur into "errored ≠ fresh".
+#[test]
+fn test_stale_keys_stay_off_the_error_channel() {
+    let project = TempDir::new().unwrap();
+    std::fs::write(project.path().join("a.rs"), "fn alpha() {}\n").unwrap();
+    let server = McpServer::new_test_with_project(project.path());
+    let req = tool_call_json("no_such_tool", json!({}));
+    let resp = server.handle_message(&req).unwrap().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    let result = &parsed["result"];
+    assert_eq!(
+        result["isError"],
+        json!(true),
+        "tool error channel: {parsed}"
+    );
+    let text = result["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("Unknown tool"), "the gate message: {parsed}");
+    assert!(
+        !text.contains("_index_stale"),
+        "no status key on errors: {text}"
+    );
+    assert!(
+        !text.contains("_resolved_root"),
+        "no root key on errors: {text}"
+    );
+}
+
+/// 4.4: the trust-withheld fallback made visible. When a project-level
+/// root override never reaches the serve (pi withholds the trust), the
+/// resolver walks from cwd to the nearest `.git` and the serve runs on
+/// that fallback root — `_resolved_root` reports exactly that root, so
+/// the wrong-route is visible in every answer instead of silently
+/// answering from an unexpected project.
+#[test]
+fn test_resolved_root_reports_the_untrusted_fallback_root() {
+    let project = TempDir::new().unwrap();
+    let sub = project.path().join("work");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("a.rs"), "fn alpha() {}\n").unwrap();
+    // .git marker: the resolver's cwd boundary (a FILE works the same as a
+    // directory for the `exists` check).
+    std::fs::write(sub.join(".git"), "gitdir: placeholder\n").unwrap();
+    // The resolver side of the fallback: no override landed, so it walks
+    // from cwd and stops at `sub`'s own .git.
+    let fallback = crate::cli::paths::resolve_project_root_from(&sub);
+    assert_eq!(fallback, sub, "the walk stops at the cwd .git boundary");
+    // The serve runs on the fallback root; every answer says so.
+    let mut server = McpServer::new_test_with_project(&fallback);
+    server.ensure_indexed().unwrap();
+    close_other_freshness_paths(&mut server);
+    let (payload, _) = ast_search_first_line(&server, "alpha");
+    assert_eq!(
+        payload["_resolved_root"].as_str().unwrap(),
+        fallback.display().to_string(),
+        "the answer exposes the fallback root verbatim: {payload}"
+    );
+}
