@@ -3,27 +3,15 @@ use clap::Parser;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
-/// Newtype wrapper around `Arc<Mutex<io::Stdout>>` so both the main loop
-/// and `McpServer::send_notification` share a single, mutex-protected handle.
-struct SharedStdout(Arc<Mutex<io::Stdout>>);
-
-/// Lock the shared stdout, recovering from mutex poison. The handle is shared with
-/// background notification writes (the file watcher / startup tasks); if one panics
-/// while holding the lock, the mutex is poisoned and a plain `.lock().unwrap()` on
-/// the main loop's write paths (which sit OUTSIDE the per-request catch_unwind) would
-/// panic and tear down the long-lived stdio session (H3). A poisoned `Stdout` has no
-/// broken invariant, so recovering the guard is safe and keeps the session alive.
+/// Lock the shared stdout, recovering from mutex poison. The main loop's
+/// write paths sit OUTSIDE both panic firewalls (the dispatch-layer one in
+/// panic_guard and the transport-level catch_unwind below), so a poisoned
+/// stdout lock under a plain `.lock().unwrap()` would panic on the write
+/// path and tear down the long-lived stdio session (H3). A poisoned
+/// `Stdout` has no broken invariant, so recovering the guard is safe and
+/// keeps the session alive.
 fn lock_stdout(m: &Mutex<io::Stdout>) -> std::sync::MutexGuard<'_, io::Stdout> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-impl Write for SharedStdout {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        lock_stdout(&self.0).write(buf)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        lock_stdout(&self.0).flush()
-    }
 }
 
 /// EPIPE on stdout (reader of `cg map | head` hung up) is a normal end of
@@ -798,12 +786,12 @@ fn run_serve(project_root_override: Option<std::path::PathBuf>) -> Result<()> {
         project_root.display()
     );
 
-    // Shared stdout handle: prevents interleaved JSON when background threads
-    // send notifications concurrently with the main loop writing responses.
+    // Shared stdout handle for the response-writing main loop. The stdio
+    // notification channel (set_notify_writer / send_progress / send_log) was
+    // removed in 3.3 — notifications were a stdio-only transport feature and
+    // the C2 HTTP transport has no channel for them — so this lock now guards
+    // the single remaining writer; it stays for poison recovery (H3).
     let stdout_shared = Arc::new(Mutex::new(io::stdout()));
-
-    // Enable MCP progress/log notifications via the same shared handle
-    server.set_notify_writer(Box::new(SharedStdout(Arc::clone(&stdout_shared))));
 
     let stdin = io::stdin();
     let mut reader = stdin.lock();

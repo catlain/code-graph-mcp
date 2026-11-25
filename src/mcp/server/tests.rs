@@ -3355,37 +3355,25 @@ app.post('/api/login', handleLogin);
             std::fs::remove_file(project_dir.path().join(format!("f{i}.ts"))).unwrap();
         }
 
-        /// Samples an INDEPENDENT read-only connection on every progress
-        /// notification the rebuild emits — i.e. from inside the transaction,
-        /// after `DELETE FROM files`.
-        struct SampleEveryProgress {
-            db_path: std::path::PathBuf,
-            samples: Arc<Mutex<Vec<i64>>>,
-        }
-        impl Write for SampleEveryProgress {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                if String::from_utf8_lossy(buf).contains("notifications/progress") {
-                    let c = rusqlite::Connection::open_with_flags(
-                        &self.db_path,
-                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                    )
-                    .expect("independent reader must not be locked out mid-rebuild");
-                    let n: i64 = c
-                        .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
-                        .unwrap();
-                    lock_or_recover(&self.samples, "samples").push(n);
-                }
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
+        // 3.3: the stdio notification channel was removed; sampling now
+        // rides the server's test-only progress tap. Each progress event
+        // still samples an INDEPENDENT read-only connection — i.e. from
+        // inside the transaction, after `DELETE FROM files`.
         let samples: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
-        server.set_notify_writer(Box::new(SampleEveryProgress {
-            db_path: db_path.clone(),
-            samples: Arc::clone(&samples),
+        server.set_progress_tap(Arc::new({
+            let db_path = db_path.clone();
+            let samples = Arc::clone(&samples);
+            move |_label: &str, _current: usize, _total: usize| {
+                let c = rusqlite::Connection::open_with_flags(
+                    &db_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .expect("independent reader must not be locked out mid-rebuild");
+                let n: i64 = c
+                    .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+                    .unwrap();
+                lock_or_recover(&samples, "samples").push(n);
+            }
         }));
 
         let result = server
@@ -3463,34 +3451,23 @@ app.post('/api/login', handleLogin);
             std::fs::remove_file(project_dir.path().join(format!("f{i}.ts"))).unwrap();
         }
 
-        struct SampleEveryProgress {
-            db_path: std::path::PathBuf,
-            samples: Arc<Mutex<Vec<i64>>>,
-        }
-        impl Write for SampleEveryProgress {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                if String::from_utf8_lossy(buf).contains("notifications/progress") {
-                    let c = rusqlite::Connection::open_with_flags(
-                        &self.db_path,
-                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                    )
-                    .expect("independent reader must not be locked out mid-rebuild");
-                    let n: i64 = c
-                        .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
-                        .unwrap();
-                    lock_or_recover(&self.samples, "samples").push(n);
-                }
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
+        // 3.3: same event-driven sampling as above, riding the test-only
+        // progress tap instead of the removed stdio notifications.
         let samples: Arc<Mutex<Vec<i64>>> = Arc::new(Mutex::new(Vec::new()));
-        server.set_notify_writer(Box::new(SampleEveryProgress {
-            db_path: db_path.clone(),
-            samples: Arc::clone(&samples),
+        server.set_progress_tap(Arc::new({
+            let db_path = db_path.clone();
+            let samples = Arc::clone(&samples);
+            move |_label: &str, _current: usize, _total: usize| {
+                let c = rusqlite::Connection::open_with_flags(
+                    &db_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .expect("independent reader must not be locked out mid-rebuild");
+                let n: i64 = c
+                    .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+                    .unwrap();
+                lock_or_recover(&samples, "samples").push(n);
+            }
         }));
 
         // Consumed before the incremental runs, so the arm wipes the index that

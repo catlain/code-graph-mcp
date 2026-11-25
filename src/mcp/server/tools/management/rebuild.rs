@@ -49,7 +49,8 @@ impl McpServer {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
 
-        self.send_log("info", "Rebuilding index...");
+        // 3.3: stdio notifications removed; info logs go to tracing.
+        tracing::info!("Rebuilding index...");
 
         // 2.5: the heavy half (wipe + re-index in one transaction, cache and
         // stale reset) runs on the actor; this side waits for the reply and

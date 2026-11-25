@@ -2615,12 +2615,13 @@ fn test_func() {
 
 #[test]
 fn test_rust_try_expr_and_match_calls() {
-    // Reproduce actual patterns from main.rs run_serve: try expressions, match scrutinee, method calls
+    // Patterns modeled on main.rs run_serve: try expressions, match
+    // scrutinee, method calls. (3.3 removed set_notify_writer from the real
+    // run_serve; the sample keeps only calls that still exist.)
     let code = r#"
 fn run_serve() {
     let project_root = std::env::current_dir().unwrap();
     let server = code_graph_mcp::mcp::server::McpServer::from_project_root(&project_root).unwrap();
-    server.set_notify_writer(Box::new(io::stdout()));
     match server.handle_message(&buf) {
         Ok(Some(response)) => {
             writeln!(stdout, "{}", response).unwrap();
@@ -2642,11 +2643,6 @@ fn run_serve() {
     assert!(
         calls.contains(&("run_serve", "from_project_root")),
         "McpServer::from_project_root() missing, got: {:?}",
-        calls
-    );
-    assert!(
-        calls.contains(&("run_serve", "set_notify_writer")),
-        "server.set_notify_writer() missing, got: {:?}",
         calls
     );
     assert!(

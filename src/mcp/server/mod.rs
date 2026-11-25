@@ -15,7 +15,6 @@ use helpers::*;
 use anyhow::{anyhow, Result};
 use serde_json::json;
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
@@ -479,11 +478,16 @@ impl CacheState {
 ///   6. embedding_model
 ///   7. promoted_db (innermost; `write_db()` may be called under 6 but never
 ///      the reverse, and it must NOT be re-entered while a `WriteDb` is alive)
-///   8. notify_writer / metrics
+///   8. metrics
 ///
 /// `last_promotion_attempt` is leaf-only (taken and released inside
 /// `try_promote_to_primary` before any other lock).
 ///
+// 3.3: test-only progress tap callback (see `McpServer::progress_tap`).
+// Absent from every non-test build.
+#[cfg(test)]
+pub(super) type ProgressTap = std::sync::Arc<dyn Fn(&str, usize, usize) + Send + Sync>;
+
 /// In practice, only one lock is held at a time due to the single-threaded
 /// stdio loop. This ordering documents the safe sequence if concurrency is added.
 pub struct McpServer {
@@ -495,9 +499,13 @@ pub struct McpServer {
     pub(super) watcher: Arc<Mutex<Option<WatcherState>>>,
     pub(super) last_incremental_check: Mutex<std::time::Instant>,
     pub(super) dir_cache: Mutex<Option<crate::indexer::merkle::DirectoryCache>>,
-    /// Writer for sending MCP notifications (progress, logging) to the client.
-    /// Set to stdout in production; None in tests.
-    pub(super) notify_writer: Mutex<Option<Box<dyn Write + Send>>>,
+    /// 3.3: test-only progress tap, replacing the removed stdio progress
+    /// notifications. The transaction-visibility tests in tests.rs need an
+    /// event-driven sampler during inline indexing and `wipe_and_rebuild`;
+    /// production progress goes to `tracing` (the C2 HTTP transport has no
+    /// notification channel). Absent from every non-test build.
+    #[cfg(test)]
+    pub(super) progress_tap: Mutex<Option<ProgressTap>>,
     /// Background indexing state (startup indexing lifecycle + embedding flag).
     pub(super) indexing: IndexingState,
     /// Cached query results (project_map, module_overviews) with TTL invalidation.
@@ -662,7 +670,8 @@ impl McpServer {
                 std::time::Instant::now() - std::time::Duration::from_secs(60),
             ),
             dir_cache: Mutex::new(None),
-            notify_writer: Mutex::new(None),
+            #[cfg(test)]
+            progress_tap: Mutex::new(None),
             indexing: IndexingState::new(),
             cache,
             stale,
@@ -768,10 +777,9 @@ impl McpServer {
         self.indexing
             .pending_incremental
             .store(true, Ordering::Release);
-        self.send_log(
-            "info",
+        tracing::info!(
             "Acquired the index lock — promoted from secondary to primary; \
-             indexing and file watching are now active.",
+             indexing and file watching are now active."
         );
         self.start_post_index_services(&root);
         true
@@ -826,7 +834,8 @@ impl McpServer {
                 std::time::Instant::now() - std::time::Duration::from_secs(60),
             ),
             dir_cache: Mutex::new(None),
-            notify_writer: Mutex::new(None),
+            #[cfg(test)]
+            progress_tap: Mutex::new(None),
             indexing: IndexingState::new(),
             cache,
             stale,
@@ -869,7 +878,8 @@ impl McpServer {
                 std::time::Instant::now() - std::time::Duration::from_secs(60),
             ),
             dir_cache: Mutex::new(None),
-            notify_writer: Mutex::new(None),
+            #[cfg(test)]
+            progress_tap: Mutex::new(None),
             indexing: IndexingState::new(),
             cache,
             stale,
@@ -884,11 +894,6 @@ impl McpServer {
             timing: TimingConfig::for_tests(),
             result_refresh_budget: crate::indexer::resync::RESYNC_BUDGET,
         }
-    }
-
-    /// Set the writer for sending MCP notifications to the client.
-    pub fn set_notify_writer(&self, writer: Box<dyn Write + Send>) {
-        *lock_or_recover(&self.notify_writer, "notify_writer") = Some(writer);
     }
 
     /// Flush aggregated session metrics to .code-graph/usage.jsonl.
@@ -950,14 +955,11 @@ impl McpServer {
                     .unwrap_or(false);
                 if has_data {
                     *lock_or_recover(&self.indexed, "indexed") = true;
-                    self.send_log(
-                        "info",
-                        "Secondary instance: using existing index (read-only).",
-                    );
+                    tracing::info!("Secondary instance: using existing index (read-only).");
                     // Embedding uses its own DB connection and is append-only — safe for secondary
                     self.spawn_background_embedding();
                 } else {
-                    self.send_log("info", "Secondary instance: no index available yet. Queries will work once the primary instance finishes indexing.");
+                    tracing::info!("Secondary instance: no index available yet. Queries will work once the primary instance finishes indexing.");
                 }
                 return;
             }
@@ -1019,9 +1021,9 @@ impl McpServer {
         ) = false;
 
         if has_existing_index {
-            self.send_log("info", "Updating index in background (incremental)...");
+            tracing::info!("Updating index in background (incremental)...");
         } else {
-            self.send_log("info", "Building index in background...");
+            tracing::info!("Building index in background...");
         }
 
         let db_path = project_root.join(CODE_GRAPH_DIR).join("index.db");
@@ -1244,7 +1246,7 @@ impl McpServer {
         if let Some(err_msg) =
             lock_or_recover(&self.indexing.startup_index_error, "startup_error").take()
         {
-            self.send_log("error", &err_msg);
+            tracing::error!("{err_msg}");
         }
 
         let result = lock_or_recover(&self.indexing.startup_index_result, "startup_result").take();
@@ -1275,15 +1277,12 @@ impl McpServer {
         );
 
         if r.files_indexed > 0 {
-            self.send_log(
-                "info",
-                &format!(
-                    "Indexed {} files ({} nodes, {} edges).",
-                    r.files_indexed, r.nodes_created, r.edges_created
-                ),
+            tracing::info!(
+                "Indexed {} files ({} nodes, {} edges).",
+                r.files_indexed, r.nodes_created, r.edges_created
             );
         } else {
-            self.send_log("info", "Index is up to date.");
+            tracing::info!("Index is up to date.");
         }
 
         // Safety net: ensure progress file is removed (normally done by IndexGuard)
@@ -1309,10 +1308,10 @@ impl McpServer {
                         _watcher: fw,
                         receiver: rx,
                     });
-                    self.send_log("info", "File watcher started automatically.");
+                    tracing::info!("File watcher started automatically.");
                 }
                 Err(e) => {
-                    self.send_log("warning", &format!("Could not start file watcher: {}", e));
+                    tracing::warn!("Could not start file watcher: {}", e);
                 }
             }
         }
@@ -1570,42 +1569,24 @@ impl McpServer {
         &self.db
     }
 
-    /// Send a JSON-RPC notification to the client (non-blocking, best-effort).
-    fn send_notification(&self, method: &str, params: serde_json::Value) {
-        let mut guard = lock_or_recover(&self.notify_writer, "notify_writer");
-        if let Some(ref mut writer) = *guard {
-            let msg = json!({
-                "jsonrpc": "2.0",
-                "method": method,
-                "params": params,
-            });
-            let _ = writeln!(writer, "{}", msg);
-            let _ = writer.flush();
+    /// 3.3: install the test-only progress tap that replaced observing
+    /// `notifications/progress` on the notify writer. Production indexing
+    /// progress is a tracing::debug line; HTTP (C2) has no notification
+    /// channel at all, so no production path ever reaches this tap.
+    #[cfg(test)]
+    pub(crate) fn set_progress_tap(
+        &self,
+        tap: ProgressTap,
+    ) {
+        *lock_or_recover(&self.progress_tap, "progress_tap") = Some(tap);
+    }
+
+    #[cfg(test)]
+    fn tap_progress(&self, label: &str, current: usize, total: usize) {
+        let tap = lock_or_recover(&self.progress_tap, "progress_tap").clone();
+        if let Some(tap) = tap.as_ref() {
+            tap(label, current, total);
         }
-    }
-
-    /// Send MCP progress notification.
-    pub(super) fn send_progress(&self, token: &str, current: usize, total: usize) {
-        self.send_notification(
-            "notifications/progress",
-            json!({
-                "progressToken": token,
-                "progress": current,
-                "total": total,
-            }),
-        );
-    }
-
-    /// Send MCP log notification.
-    pub(super) fn send_log(&self, level: &str, message: &str) {
-        self.send_notification(
-            "notifications/message",
-            json!({
-                "level": level,
-                "logger": "code-graph",
-                "data": message,
-            }),
-        );
     }
 
     /// Ensure index is up-to-date. On first call, runs full index.
@@ -1690,19 +1671,22 @@ impl McpServer {
             let has_existing = queries::get_index_status(self.db.conn(), false)
                 .map(|s| s.files_count > 0)
                 .unwrap_or(false);
+            // 3.3: stdio progress notifications removed (C2's HTTP transport
+            // has no channel); progress is tracing-debug, and the cfg(test)
+            // tap keeps event-driven sampling for the transaction-visibility
+            // tests.
             let progress_cb = |_phase: IndexPhase, current: usize, total: usize| {
-                self.send_progress("indexing", current, total);
+                tracing::debug!("[index-progress] {}/{} files", current, total);
+                #[cfg(test)]
+                self.tap_progress("indexing", current, total);
             };
             let write_db = self.write_db();
             let result = if has_existing {
-                self.send_log(
-                    "info",
-                    "Snapshot data present — running incremental drift-check...",
-                );
+                tracing::info!("Snapshot data present — running incremental drift-check...");
                 use crate::indexer::pipeline::run_incremental_index;
                 run_incremental_index(&write_db, &project_root, None, Some(&progress_cb))?
             } else {
-                self.send_log("info", "Scanning and indexing project files...");
+                tracing::info!("Scanning and indexing project files...");
                 // Skip inline embedding for full index (too slow), background thread handles it
                 run_full_index(&write_db, &project_root, None, Some(&progress_cb))?
             };
@@ -1793,8 +1777,13 @@ impl McpServer {
         model: Option<&EmbeddingModel>,
         progress_label: &str,
     ) -> Result<crate::indexer::pipeline::IndexResult> {
+        // 3.3: stdio progress notifications removed (C2's HTTP transport has
+        // no channel); tracing-debug plus the cfg(test) tap for the
+        // transaction-visibility tests that sample on every event.
         let progress_cb = |_phase: IndexPhase, current: usize, total: usize| {
-            self.send_progress(progress_label, current, total);
+            tracing::debug!("[index-progress:{}] {}/{} files", progress_label, current, total);
+            #[cfg(test)]
+            self.tap_progress(progress_label, current, total);
         };
 
         let result = {

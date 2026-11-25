@@ -38,7 +38,7 @@ fn lock_or_recover<'a, T>(lock: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
 /// `may_write_index()`, which returns false the moment `is_primary` flips;
 /// the periodic backfill thread watches the same flag and exits on its next
 /// tick. Logging goes to tracing only — the host session may already be
-/// gone, and `send_log` would write into a dead pipe.
+/// gone, and any client-side notification pipe would be dead.
 pub(super) fn demote_primary(
     is_primary: &AtomicBool,
     watcher: &Mutex<Option<WatcherState>>,
