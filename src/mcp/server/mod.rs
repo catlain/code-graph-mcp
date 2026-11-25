@@ -439,6 +439,18 @@ impl IndexingState {
 }
 
 /// Cached query results with TTL-based invalidation.
+///
+/// Project scoping (daemon-query-actorization 3.2): keys are bare paths —
+/// safe today because one McpServer instance IS one project domain (single
+/// `db`, single `project_root`, one actor; one server per process via
+/// `from_project_root`, no multi-project routing exists in this fork), so
+/// cross-project key collisions cannot occur. Cross-instance concurrency is
+/// handled by the index file lock (primary/secondary), and a secondary
+/// instance never funnels another project's data through this cache. When C3
+/// daemonizes multiple projects into one process, this state moves down with
+/// the per-project ProjectActor (the writer side already invalidates it from
+/// write commands: actor/writer.rs, actor/rebuild.rs) — re-keying to
+/// (project_id, path) now would be over-design.
 pub(crate) struct CacheState {
     /// Cached project_map result: (timestamp, json_value). Invalidated on re-index.
     pub(super) cached_project_map: Mutex<Option<(std::time::Instant, serde_json::Value)>>,
