@@ -21,30 +21,14 @@ use crate::embedding::model::EmbeddingModel;
 
 use super::{CacheState, StaleSignal};
 
+mod command;
+pub(super) use command::ActorCommand;
+use command::QUEUE_CAPACITY;
 mod gate;
 pub(super) use gate::QueryGuard;
+mod rebuild;
 mod writer;
 use writer::{actor_loop, ActorDeps};
-
-/// Work for the actor. What crosses the channel is a classified plan, not a
-/// request to classify: `plan_file_refresh` runs on the query thread and the
-/// hashes travel with the plan, so the writer re-hashes nothing. One variant
-/// per write the query side can originate; the others arrive with their
-/// callers (management tools in 2.5, incremental and backfill later), not
-/// before — an unconstructed variant is dead code.
-pub(super) enum ActorCommand {
-    /// A classified refresh: rows of deleted files to drop, and `(path, hash)`
-    /// pairs to re-index at the hash the query thread saw.
-    ApplyFileRefreshes {
-        drop_rows: Vec<String>,
-        reindex: Vec<(String, String)>,
-    },
-}
-
-/// Commands the queue holds before `enqueue` starts answering "not queued".
-/// Each carries at most one tool call's plan (`RESYNC_BUDGET` files), so this
-/// is headroom for a burst of calls, not a buffer for an index run.
-const QUEUE_CAPACITY: usize = 64;
 
 /// The query side's handle: enqueue (never blocking) and observe.
 pub(super) struct ActorHandle {
@@ -140,6 +124,17 @@ impl ActorHandle {
         }
     }
 
+    /// Hand a MANAGEMENT command to the actor. Same never-blocking queue,
+    /// but no freshness bookkeeping: a rebuild is not a staleness event, so
+    /// it must not arm the signal [`Self::enqueue`] maintains, and its
+    /// outcome reaches the caller through the command's own reply channel.
+    pub(super) fn enqueue_management(&self, cmd: ActorCommand) -> Result<(), ()> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(());
+        };
+        tx.try_send(cmd).map_err(|_| ())
+    }
+
     /// Block until nothing is in flight, or `timeout` passes.
     ///
     /// Test observation only, hence compiled only for tests: a tool call must
@@ -191,5 +186,7 @@ impl Drop for ActorHandle {
 mod fixture;
 #[cfg(test)]
 mod gate_tests;
+#[cfg(test)]
+mod rebuild_tests;
 #[cfg(test)]
 mod tests;

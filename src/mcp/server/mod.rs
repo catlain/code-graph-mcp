@@ -1746,6 +1746,13 @@ impl McpServer {
     /// Wipe every `files` row and rebuild the whole index — inside ONE
     /// transaction, so external readers never see the gap.
     ///
+    /// 2.5 note on callers: the `rebuild_index` tool no longer comes through
+    /// here — it enqueues `ActorCommand::RebuildIndex` and the actor runs its
+    /// own wipe+reindex (`actor/rebuild.rs`), same transaction shape, plus the
+    /// actor-owned resets (caches, stale signal). What remains on this path
+    /// is the FK-recovery arm below (`ensure_indexed`'s repair after an
+    /// incremental crash), so instance-side bookkeeping stays as-is.
+    ///
     /// Two callers used to spell this out separately and had drifted into
     /// OPPOSITE transaction shapes (audit 2026-09-02 P2-4): `tool_rebuild_index`
     /// wrapped DELETE + rebuild in one `unchecked_transaction`, with a comment

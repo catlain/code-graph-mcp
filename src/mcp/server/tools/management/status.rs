@@ -1,63 +1,10 @@
-//! Management tools: `start_watch`, `stop_watch`, `get_index_status`, `rebuild_index`.
-//! Hidden from `tools/list` (call by name via raw JSON-RPC or CLI subcommand).
+//! `get_index_status` — pure observation (the management tool with no write
+//! half): index stats, liveness anchors, and the 2.3b `file_refresh` report.
+//! Split from `management.rs` in 2.5 when the file crossed the 300-line guard.
 
-use super::super::*;
+use crate::mcp::server::*;
 
 impl McpServer {
-    pub(in crate::mcp::server) fn tool_start_watch(&self) -> Result<serde_json::Value> {
-        if !self.is_primary() {
-            return Ok(json!({
-                "status": "secondary",
-                "message": "This instance is in secondary (read-only) mode. File watching is handled by the primary instance."
-            }));
-        }
-        let project_root = self
-            .project_root
-            .as_ref()
-            .ok_or_else(|| anyhow!("No project root configured"))?;
-
-        let mut watcher_guard = lock_or_recover(&self.watcher, "watcher");
-        if watcher_guard.is_some() {
-            return Ok(json!({
-                "status": "already_watching",
-                "message": "File watcher is already running"
-            }));
-        }
-
-        let (tx, rx) = mpsc::sync_channel(crate::indexer::watcher::WATCHER_CHANNEL_BOUND);
-        let fw = FileWatcher::start(project_root, tx)?;
-        *watcher_guard = Some(WatcherState {
-            _watcher: fw,
-            receiver: rx,
-        });
-
-        Ok(json!({
-            "status": "watching",
-            "message": "File watcher started. Changes will be detected and indexed on next tool call."
-        }))
-    }
-
-    pub(in crate::mcp::server) fn tool_stop_watch(&self) -> Result<serde_json::Value> {
-        if !self.is_primary() {
-            return Ok(json!({
-                "status": "secondary",
-                "message": "This instance is in secondary (read-only) mode. File watching is handled by the primary instance."
-            }));
-        }
-        let mut watcher_guard = lock_or_recover(&self.watcher, "watcher");
-        if watcher_guard.is_none() {
-            return Ok(json!({
-                "status": "not_watching",
-                "message": "File watcher was not running"
-            }));
-        }
-        *watcher_guard = None; // Drops the FileWatcher, stopping it
-        Ok(json!({
-            "status": "stopped",
-            "message": "File watcher stopped"
-        }))
-    }
-
     pub(in crate::mcp::server) fn tool_get_index_status(&self) -> Result<serde_json::Value> {
         let mut status = serde_json::to_value(queries::get_index_status(
             self.db.conn(),
@@ -224,68 +171,5 @@ impl McpServer {
         }
 
         Ok(status)
-    }
-
-    pub(in crate::mcp::server) fn tool_rebuild_index(
-        &self,
-        args: &serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        if !self.is_primary() {
-            return Ok(json!({
-                "status": "secondary",
-                "message": "This instance is in secondary (read-only) mode. Rebuild must be done from the primary instance."
-            }));
-        }
-        let confirm = arg_bool(args, "confirm", false)?;
-        if !confirm {
-            return Err(anyhow!("Must pass confirm: true to rebuild index"));
-        }
-
-        let project_root = self
-            .project_root
-            .as_ref()
-            .ok_or_else(|| anyhow!("No project root configured"))?;
-
-        // Wait for background embedding to finish before clearing data
-        // to avoid race where embedding thread writes vectors for deleted nodes.
-        // Returning Ok({status:"busy"}) rather than Err matches
-        // `run_incremental_with_cache_restore`'s precedent and keeps the
-        // usage-metrics error counter from inflating on legitimate retry signals.
-        // 30s accommodates larger projects whose embedding pass exceeds 10s;
-        // historical usage.jsonl showed rebuild_index max_ms=10009 across 5/9
-        // calls — a deadline cliff, not a real failure mode.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while self.indexing.embedding_in_progress.load(Ordering::Acquire) {
-            if std::time::Instant::now() > deadline {
-                return Ok(json!({
-                    "status": "busy",
-                    "message": "Background embedding still in progress. Retry in a few seconds.",
-                    "retry_after_ms": 2000,
-                }));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-
-        self.send_log("info", "Rebuilding index...");
-
-        // Atomicity, the transaction shape and why a rename swap can't be used
-        // here: see `McpServer::wipe_and_rebuild`. `model = None` skips inline
-        // embedding — the background thread it spawns handles it.
-        let result = self.wipe_and_rebuild(project_root, None, "rebuild-index")?;
-
-        Ok(json!({
-            "status": "rebuilt",
-            "files_indexed": result.files_indexed,
-            "nodes_created": result.nodes_created,
-            "edges_created": result.edges_created,
-            // Parity with the CLI's index envelope (emit_index_json), which has
-            // carried this since the counter existed. Emitted UNCONDITIONALLY,
-            // unlike the get_index_status copy: the rebuild ran in-band right
-            // here, so 0 genuinely means "this run hit no syntax errors" rather
-            // than "nobody indexed anything yet", and omitting it would leave the
-            // caller unable to tell a clean rebuild from a surface that cannot
-            // report.
-            "files_with_parse_errors": result.stats.files_with_parse_errors,
-        }))
     }
 }

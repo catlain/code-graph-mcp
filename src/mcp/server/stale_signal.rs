@@ -63,6 +63,16 @@ impl StaleSignal {
     pub(crate) fn mark_unqueued(&self) {
         self.stale.store(true, Ordering::Release);
     }
+
+    /// A full rebuild just committed: every pending plan referred to rows the
+    /// wipe deleted, and the snapshot now reflects the disk, so nothing is
+    /// in flight and nothing is stale. Used by the actor's `RebuildIndex` arm
+    /// (2.5) — the one write that supersedes freshness bookkeeping instead of
+    /// participating in it.
+    pub(crate) fn rebuild_reset(&self) {
+        self.pending.store(0, Ordering::Release);
+        self.stale.store(false, Ordering::Release);
+    }
 }
 
 impl Default for StaleSignal {
