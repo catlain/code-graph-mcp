@@ -803,7 +803,8 @@ impl McpServer {
     }
 
     /// Attempt to install a snapshot for `project_root` without logging (no `&self`).
-    /// Called during `from_project_root` before the db connection is opened.
+    /// Called from `ActorHandle::spawn` (via `install_snapshot_on_first_build`), the
+    /// actor's first-build step, so before the db connection is opened.
     /// Succeeds silently, fails silently (snapshot is best-effort).
     fn maybe_install_snapshot(project_root: &Path) {
         let url = match crate::snapshot::resolve_snapshot_source(project_root) {
