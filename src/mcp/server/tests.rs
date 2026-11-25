@@ -6656,19 +6656,21 @@ fn test_stale_keys_stay_off_the_error_channel() {
 /// that fallback root — `_resolved_root` reports exactly that root, so
 /// the wrong-route is visible in every answer instead of silently
 /// answering from an unexpected project.
+///
+/// (The walk itself is the cli/paths.rs resolver, covered by its own 7
+/// tests there; the mcp surface may not borrow from cli — the
+/// hardening guard — so this test only proves the serve side: whatever
+/// fallback root the resolver handed over, every answer reports it.)
 #[test]
 fn test_resolved_root_reports_the_untrusted_fallback_root() {
     let project = TempDir::new().unwrap();
     let sub = project.path().join("work");
     std::fs::create_dir(&sub).unwrap();
     std::fs::write(sub.join("a.rs"), "fn alpha() {}\n").unwrap();
-    // .git marker: the resolver's cwd boundary (a FILE works the same as a
-    // directory for the `exists` check).
+    // .git marker: the resolver's cwd boundary — the walk from `sub`
+    // stops here, so this is the root a trust-withheld serve would get.
     std::fs::write(sub.join(".git"), "gitdir: placeholder\n").unwrap();
-    // The resolver side of the fallback: no override landed, so it walks
-    // from cwd and stops at `sub`'s own .git.
-    let fallback = crate::cli::paths::resolve_project_root_from(&sub);
-    assert_eq!(fallback, sub, "the walk stops at the cwd .git boundary");
+    let fallback = sub;
     // The serve runs on the fallback root; every answer says so.
     let mut server = McpServer::new_test_with_project(&fallback);
     server.ensure_indexed().unwrap();
