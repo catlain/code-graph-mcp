@@ -20,10 +20,11 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::embedding::model::EmbeddingModel;
-use crate::indexer::pipeline::{
-    apply_file_refreshes, plan_file_refresh, FileRefresh, RefreshScope,
-};
+use crate::indexer::pipeline::{apply_file_refreshes, RefreshScope};
 use crate::storage::db::Database;
+
+mod plan;
+pub use plan::{plan_stale_files, ResyncPlan};
 
 /// Files re-indexed for one query. Bounds interactive latency: a common name
 /// spanning many edited files must not turn a read command into an index run.
@@ -109,51 +110,25 @@ pub fn resync_stale_files(
     budget: usize,
     scope: RefreshScope,
 ) -> ResyncOutcome {
-    let mut outcome = ResyncOutcome::default();
-
-    let mut files: Vec<&str> = paths.iter().map(String::as_str).collect();
-    files.sort_unstable();
-    files.dedup();
-    if files.is_empty() {
+    let plan = plan_stale_files(db, root, paths, budget, scope);
+    let mut outcome = ResyncOutcome {
+        refreshed: 0,
+        skipped_over_budget: plan.skipped_over_budget.len(),
+        failed: plan.failed.len(),
+        stale_paths: plan
+            .skipped_over_budget
+            .iter()
+            .chain(plan.failed.iter())
+            .cloned()
+            .collect(),
+    };
+    // Pass 3 — one batched write for everything that survived, on this
+    // connection.
+    let changed = plan.len();
+    if changed == 0 {
         return outcome;
     }
-
-    // Pass 1 — classify. This is the only place the bytes are hashed; the hash
-    // travels with the plan into the indexer.
-    let mut drop_rows: Vec<String> = Vec::new();
-    let mut reindex: Vec<(String, String)> = Vec::new();
-    for f in files {
-        match plan_file_refresh(db, root, f, scope) {
-            Ok(FileRefresh::Fresh) => {}
-            Ok(FileRefresh::DropStaleRow) => drop_rows.push(f.to_string()),
-            Ok(FileRefresh::Reindex(hash)) => reindex.push((f.to_string(), hash)),
-            // Indexed but unreadable now (EACCES / EIO — a file that is merely
-            // GONE is planned as DropStaleRow, not an error). Nothing can be
-            // refreshed, so say it is stale rather than imply it is current.
-            Err(_) => {
-                outcome.failed += 1;
-                outcome.stale_paths.insert(f.to_string());
-            }
-        }
-    }
-    if drop_rows.is_empty() && reindex.is_empty() {
-        return outcome;
-    }
-
-    // Pass 2 — spend the budget. It bounds re-indexing, the expensive half;
-    // dropping the rows of deleted files is a single statement and would leave
-    // phantom nodes in the answer if it were deferred.
-    if reindex.len() > budget {
-        for (f, _) in reindex.drain(budget..) {
-            outcome.skipped_over_budget += 1;
-            outcome.stale_paths.insert(f);
-        }
-    }
-
-    // Pass 3 — one batched write for everything that survived, on whatever
-    // connection applies it (the CLI's own, or the MCP actor's).
-    let changed = drop_rows.len() + reindex.len();
-    match apply_resync_plan(db, root, &drop_rows, &reindex, None) {
+    match apply_resync_plan(db, root, &plan.drop_rows, &plan.reindex, None) {
         Ok(true) => outcome.refreshed += changed,
         // Beside another index run (the write fails fast and a failed refresh
         // leaves its run token — E2E 2026-10-16 round 4) or on a failed batch:
@@ -161,10 +136,10 @@ pub fn resync_stale_files(
         // report — every file in it is still stale, rows kept as they were.
         Ok(false) | Err(_) => {
             outcome.failed += changed;
-            outcome.stale_paths.extend(drop_rows);
+            outcome.stale_paths.extend(plan.drop_rows);
             outcome
                 .stale_paths
-                .extend(reindex.into_iter().map(|(f, _)| f));
+                .extend(plan.reindex.into_iter().map(|(f, _)| f));
         }
     }
     outcome

@@ -31,17 +31,19 @@ use rusqlite::Connection;
 use super::{CacheState, FuzzyResolution, McpServer, CODE_GRAPH_DIR};
 use crate::storage::db::Database;
 
-/// Tools whose file-path ARGUMENT is refreshed by the `dispatch_tool` gate
-/// before the handler runs: `(tool name, argument key)`. Their handlers live
-/// on `QueryCtx` (read-only connection) and cannot reach
-/// `ensure_file_fresh_opt`; the gate is their one write-side seam. The parity
-/// guard in tests/freshness_parity.rs reads THIS table, so a path-taking tool
-/// that moves onto QueryCtx goes here — not into its handler body.
+/// Tools whose file-path ARGUMENT dispatch_tool classifies for freshness
+/// before the handler runs: `(tool name, argument key)`. Together with the
+/// `node_id`'s own file these are the input-side candidates: a changed one is
+/// queued for the actor and the answer comes from the current snapshot (2.3b).
+/// The parity guard in tests/freshness_parity.rs reads THIS table, so a
+/// path-taking tool goes here — not into its handler body.
 pub(super) const INPUT_REFRESH_TOOLS: &[(&str, &str)] = &[
     ("module_overview", "path"),
     ("find_dead_code", "path"),
     ("dependency_graph", "path"),
     ("get_call_graph", "file_path"),
+    ("get_ast_node", "file_path"),
+    ("find_references", "file_path"),
 ];
 
 /// Freshness signal shared between query contexts and the project actor.
@@ -86,7 +88,10 @@ impl StaleSignal {
     /// [`Self::mark_unqueued`], which is how a skipped or failed batch keeps
     /// the snapshot marked while it is not current.
     pub(crate) fn applied(&self, n: usize) {
-        let left = self.pending.fetch_sub(n, Ordering::AcqRel).saturating_sub(n);
+        let left = self
+            .pending
+            .fetch_sub(n, Ordering::AcqRel)
+            .saturating_sub(n);
         if left == 0 {
             self.stale.store(false, Ordering::Release);
         }

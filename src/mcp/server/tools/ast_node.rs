@@ -35,66 +35,15 @@ pub(in crate::mcp::server) enum ImpactSeed {
     NameInFile,
 }
 
-/// Outcome of refreshing the file a `node_id` lives in (CON-10).
-pub(in crate::mcp::server) enum NodeIdRefresh {
-    /// Nothing was re-indexed, so the id still names what it named.
-    Unchanged,
-    /// The file was re-indexed; this is the same symbol's new id.
-    Renumbered(i64),
-    /// The file was re-indexed and the symbol is no longer in it.
-    Gone { name: String, file_path: String },
-}
-
 impl McpServer {
-    /// Re-index the file a `node_id` points into, then re-resolve the node BY
-    /// IDENTITY rather than by id.
-    ///
-    /// Re-resolving by id would be the obvious shortcut and is wrong: `nodes.id`
-    /// is a bare `INTEGER PRIMARY KEY`, i.e. a rowid alias with no AUTOINCREMENT,
-    /// and an incremental re-index deletes and re-inserts the file's rows. SQLite
-    /// then hands out `max(rowid)+1`, so ids freed by the delete get REUSED —
-    /// the caller's stale id can come back attached to a different symbol in the
-    /// same file. Identity here is (file_path, qualified_name or name, type),
-    /// which is what the tool's own "re-resolve by symbol_name + file_path" error
-    /// message already tells callers to do by hand.
-    ///
-    /// Private to this tool on purpose. `find_references` needs the same rule but
-    /// CANNOT use this: it is in `RESULT_REFRESH_TOOLS`, so `refresh_result_set`
-    /// re-dispatches it with the caller's original args, and re-indexing the
-    /// target's file here would free the id that re-dispatch is about to reuse
-    /// (pre-ship review 2026-09-07). `get_ast_node` is not re-dispatched, which
-    /// is why this is safe here and only here; the re-dispatch case is handled in
-    /// `freshness::refresh_result_set`.
-    fn refresh_node_file_and_reresolve(&self, node_id: i64) -> Result<NodeIdRefresh> {
-        let Some(nf) = queries::get_node_with_file_by_id(self.db.conn(), node_id)? else {
-            // Unknown id: leave the miss to `ast_node_by_id`, whose error already
-            // explains rebuild-scoped ids and how to re-resolve.
-            return Ok(NodeIdRefresh::Unchanged);
-        };
-        let file_path = nf.file_path;
-        let name = nf.node.name;
-        let qualified = nf.node.qualified_name;
-        let node_type = nf.node.node_type;
-
-        if !self.ensure_file_fresh_reported(Some(&file_path))? {
-            return Ok(NodeIdRefresh::Unchanged);
-        }
-
-        let hit = crate::resolve::reresolve_node_by_identity(
-            self.db.conn(),
-            &file_path,
-            &name,
-            qualified.as_deref(),
-            &node_type,
-        )?;
-        Ok(match hit {
-            Some(c) => NodeIdRefresh::Renumbered(c.node.id),
-            None => NodeIdRefresh::Gone { name, file_path },
-        })
-    }
+    /// `get_ast_node` / `read_snippet`. `stale_inputs`: the files
+    /// dispatch_tool classified as changed on disk for this call and queued —
+    /// for a node in one of them the answer is the stored snapshot, not a cut
+    /// of the live file at pre-edit line numbers (2.3b).
     pub(in crate::mcp::server) fn tool_get_ast_node(
         &self,
         args: &serde_json::Value,
+        stale_inputs: &std::collections::HashSet<String>,
     ) -> Result<serde_json::Value> {
         // Validate min_confidence at entry, BEFORE any index/freshness work, so a
         // bad value errors cleanly instead of after a possible reindex (and isn't
@@ -108,7 +57,8 @@ impl McpServer {
 
         // Normalize the caller's separator spelling ONCE, at entry, so the
         // freshness target and the index lookup key below are the same string
-        // (see `super::normalize_path_arg`). Must precede the freshness call.
+        // (see `super::normalize_path_arg`) — the same spelling dispatch_tool
+        // classifies for freshness.
         //
         // Empty/whitespace-only `file_path` behaves like absent, matching the
         // `symbol_name` treatment 40 lines below and the `.filter(|s|
@@ -123,8 +73,8 @@ impl McpServer {
             .filter(|s| !s.trim().is_empty())
             .map(|p| super::normalize_path_arg(p, self.project_root.as_deref()));
 
-        // Bound BEFORE `ensure_indexed` / `ensure_file_fresh_opt`, which can run a
-        // full index pass and re-index a file — i.e. seconds of work and a write.
+        // Bound before anything expensive (dispatch_tool's gate may have run a
+        // full index pass — seconds of work and a write).
         // Reading them afterwards meant `{"file_path": "x.ts", "compact": "true"}`
         // paid for all of that and then failed on the type; validation this cheap
         // belongs in front of the side effect, which is the rule `overview.rs`
@@ -150,51 +100,22 @@ impl McpServer {
             }
         };
 
-        // (2.1) ensure_indexed moved to dispatch_tool; file freshness stays here.
-        if !should_skip_indexing(args)? {
-            self.ensure_file_fresh_opt(file_path_arg.as_deref())?;
-        }
+        // (2.1, 2.3b) Both freshness steps — ensure_indexed and the file check —
+        // run in dispatch_tool before this handler; what they found is
+        // `stale_inputs`.
 
         // Support lookup by node_id or file_path+symbol_name
         if let Some(nid) = arg_opt_i64(args, "node_id")? {
             // When called with node_id, default context_lines=3
             let ctx = arg_clamped(args, "context_lines", "get_ast_node", 3)? as usize;
-            // CON-10: this branch used to skip the refresh entirely, reasoning
-            // that a node_id lookup "has no path to refresh against" — but the
-            // row it is about to read carries the path. With context_lines
-            // defaulting to 3 HERE and nowhere else, the branch that skipped the
-            // refresh is the one that opens the CURRENT file and cuts a window at
-            // the index's line numbers, so an insertion above the symbol returned
-            // unrelated code under that symbol's name and signature.
-            let (nid, renumbered) = if should_skip_indexing(args)? {
-                (nid, false)
-            } else {
-                match self.refresh_node_file_and_reresolve(nid)? {
-                    NodeIdRefresh::Unchanged => (nid, false),
-                    NodeIdRefresh::Renumbered(new_id) => (new_id, true),
-                    NodeIdRefresh::Gone { name, file_path } => {
-                        return Ok(json!({
-                            "error": "Symbol no longer present after refresh",
-                            "node_id": nid,
-                            "name": name,
-                            "file_path": file_path,
-                            "note": "The file changed on disk and was re-indexed before this \
-                                     answer; the symbol this node_id named is not in the new \
-                                     index. Re-resolve with get_ast_node(symbol_name, file_path) \
-                                     or ast_search.",
-                        }));
-                    }
-                }
-            };
-            // This re-reads the node the refresh above already read, and that is
-            // NOT the redundant lookup audit 2026-09-05 SURF-07 listed. Refuted
-            // here so the next round does not re-derive it: the first read exists
-            // only to learn the file path, `ensure_file_fresh_reported` can then
-            // re-index that file — deleting and re-inserting its rows, which is
-            // why `nid` may have been renumbered on the line above — and a row
-            // read BEFORE that pass is pre-re-index data. Reusing it would return
-            // the stale line numbers this branch's own CON-10 comment exists to
-            // prevent. On `skip_indexing` no refresh runs and there is one read.
+            // CON-10, asynchronously (2.3b): the file this node lives in was
+            // classified in dispatch_tool and queued if it changed. This branch
+            // used to re-index it here and re-resolve the id by identity; a call
+            // no longer re-indexes anything. The answer is the current snapshot:
+            // the id names what it named when it was issued, and for a stale file
+            // `ast_node_by_id` returns the stored source rather than cutting
+            // pre-edit line numbers out of post-edit bytes. The `freshness`
+            // object on the result says when to call again.
             let mut out = self.ast_node_by_id(
                 nid,
                 include_refs,
@@ -203,18 +124,10 @@ impl McpServer {
                 ctx,
                 compact,
                 impact_conf_rank,
+                stale_inputs,
             )?;
             if include_similar {
                 self.attach_similar(&mut out, nid, similar_top_k)?;
-            }
-            if renumbered {
-                // The id the caller passed is dead — it may already name a
-                // different symbol. Say so rather than letting them reuse it.
-                out["node_id_renumbered"] = json!(true);
-                out["note"] = json!(
-                    "This file was re-indexed to answer your call, which renumbered its nodes. \
-                     The node_id you passed is no longer valid; use the node_id in this response."
-                );
             }
             return Ok(budgeted(out));
         }
@@ -294,7 +207,7 @@ impl McpServer {
                 None => Err(anyhow!("Symbol '{}' not found in index. Use semantic_code_search to find the correct symbol name, or check spelling.", typed)),
                 Some(nf) => {
                     let nid = nf.node_id;
-                    let mut out = self.ast_node_by_id(nid, include_refs, include_tests, include_impact.then_some(ImpactSeed::NameInFile), context_lines, compact, impact_conf_rank)?;
+                    let mut out = self.ast_node_by_id(nid, include_refs, include_tests, include_impact.then_some(ImpactSeed::NameInFile), context_lines, compact, impact_conf_rank, stale_inputs)?;
                     if include_similar {
                         self.attach_similar(&mut out, nid, similar_top_k)?;
                     }
@@ -370,8 +283,11 @@ impl McpServer {
                     "qualified_name": n.qualified_name,
                 });
 
-                // Include source code: prefer context view, fall back to stored code_content
-                if context_lines > 0 {
+                // Include source code: prefer context view, fall back to stored
+                // code_content. A file dispatch queued for re-indexing is read
+                // from the index: its stored snapshot is the state this answer
+                // belongs to, the live bytes belong to the next one (2.3b).
+                if context_lines > 0 && !stale_inputs.contains(file_path) {
                     if let Some((code, first, last)) =
                         self.read_source_context(file_path, n.start_line, n.end_line, context_lines)
                     {
@@ -514,7 +430,7 @@ impl McpServer {
 
     /// Lookup AST node by node_id. `impact` adds the impact summary, seeded as
     /// [`ImpactSeed`] says.
-    #[allow(clippy::too_many_arguments)] // flag-driven introspection: 7 independent display toggles + the impact-summary confidence floor; a struct would just relocate the same fields
+    #[allow(clippy::too_many_arguments)] // flag-driven introspection: 7 independent display toggles + the impact-summary confidence floor + the files dispatch saw as stale; a struct would just relocate the same fields
     pub(in crate::mcp::server) fn ast_node_by_id(
         &self,
         node_id: i64,
@@ -524,6 +440,7 @@ impl McpServer {
         context_lines: usize,
         compact: bool,
         min_confidence_rank: u8,
+        stale_inputs: &std::collections::HashSet<String>,
     ) -> Result<serde_json::Value> {
         let nf = queries::get_node_with_file_by_id(self.db.conn(), node_id)?
             .ok_or_else(|| anyhow!(
@@ -546,8 +463,10 @@ impl McpServer {
 
         // Skip code loading in compact mode — saves tokens
         if !compact {
-            // Include source code: prefer context view when requested, fall back to stored code_content
-            if context_lines > 0 {
+            // Include source code: prefer context view, fall back to stored
+            // code_content — and never the live file for one dispatch queued:
+            // its line numbers are the index's, the bytes on disk are not (2.3b).
+            if context_lines > 0 && !stale_inputs.contains(&file_path) {
                 if let Some((code, first, last)) = self.read_source_context(
                     &file_path,
                     node.start_line,

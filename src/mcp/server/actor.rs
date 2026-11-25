@@ -8,32 +8,30 @@
 //! never waits for a write. Writes run on this actor's thread, serially, and
 //! the query answers from its snapshot with a disclosure.
 //!
-//! What crosses the channel is a classified plan, not a request to classify:
-//! `plan_file_refresh` (a pure read — stored hash vs. bytes) runs on the
-//! query thread and the resulting hashes travel with the plan, so the actor
-//! re-hashes nothing. The actor adds only what the query side cannot do: the
-//! write connection, `apply_resync_plan`'s in-flight guard, and the cache
-//! invalidation that must follow a write.
-//!
 //! Queue policy: `try_send`. A full queue degrades to "stale, not queued",
 //! which the caller discloses; the query thread never blocks on a write.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use crate::embedding::model::EmbeddingModel;
-use crate::indexer::resync::apply_resync_plan;
-use crate::storage::db::Database;
 
-use super::{lock_or_recover, CacheState, StaleSignal, CODE_GRAPH_DIR};
+use super::{CacheState, StaleSignal};
 
-/// Work for the actor. One variant per write the query side can originate;
-/// the others arrive with their callers (management tools in 2.5, incremental
-/// and backfill later), not before — an unconstructed variant is dead code.
-#[allow(dead_code)] // 2.3b: the freshness legs in freshness.rs become the callers
+mod gate;
+pub(super) use gate::QueryGuard;
+mod writer;
+use writer::{actor_loop, ActorDeps};
+
+/// Work for the actor. What crosses the channel is a classified plan, not a
+/// request to classify: `plan_file_refresh` runs on the query thread and the
+/// hashes travel with the plan, so the writer re-hashes nothing. One variant
+/// per write the query side can originate; the others arrive with their
+/// callers (management tools in 2.5, incremental and backfill later), not
+/// before — an unconstructed variant is dead code.
 pub(super) enum ActorCommand {
     /// A classified refresh: rows of deleted files to drop, and `(path, hash)`
     /// pairs to re-index at the hash the query thread saw.
@@ -57,14 +55,20 @@ pub(super) struct ActorHandle {
     /// daemon's hang probe (C2, D8) reads it at batch boundaries — a thread
     /// stuck mid-write stops advancing it.
     last_batch_finished_ms: Arc<AtomicU64>,
+    /// Dispatches in flight. The actor lets them finish before it writes, so
+    /// a query reads the state it classified (D1: the write waits for the
+    /// query, never the other way round).
+    queries_in_flight: Arc<AtomicUsize>,
 }
 
 impl ActorHandle {
-    /// An actor for the project at `project_root`. `None` (a server without a
+    /// An actor for the project at `project_root`, holding the server's write
+    /// role flag so the loop can see a demotion. `None` (a server without a
     /// project) yields a detached handle: nothing to refresh, `enqueue`
     /// reports "not queued".
     pub(super) fn spawn(
         project_root: Option<&Path>,
+        is_primary: Arc<AtomicBool>,
         embedding_model: Arc<Mutex<Option<EmbeddingModel>>>,
         cache: Arc<CacheState>,
         stale: Arc<StaleSignal>,
@@ -74,12 +78,25 @@ impl ActorHandle {
         };
         let (tx, rx) = sync_channel(QUEUE_CAPACITY);
         let last_batch_finished_ms = Arc::new(AtomicU64::new(0));
+        let queries_in_flight = Arc::new(AtomicUsize::new(0));
         let thread = std::thread::Builder::new()
             .name("code-graph-actor".into())
             .spawn({
                 let stale = Arc::clone(&stale);
                 let last = Arc::clone(&last_batch_finished_ms);
-                move || actor_loop(root, rx, embedding_model, cache, stale, last)
+                let queries = Arc::clone(&queries_in_flight);
+                move || {
+                    actor_loop(ActorDeps {
+                        root,
+                        rx,
+                        embedding_model,
+                        cache,
+                        is_primary,
+                        stale,
+                        last_batch_finished_ms: last,
+                        queries_in_flight: queries,
+                    })
+                }
             })
             .expect("spawning the project actor thread");
         Self {
@@ -87,6 +104,7 @@ impl ActorHandle {
             thread: Some(thread),
             stale,
             last_batch_finished_ms,
+            queries_in_flight,
         }
     }
 
@@ -97,6 +115,7 @@ impl ActorHandle {
             thread: None,
             stale,
             last_batch_finished_ms: Arc::new(AtomicU64::new(0)),
+            queries_in_flight: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -104,7 +123,6 @@ impl ActorHandle {
     /// in-flight counter advances by `n`); `Err(())` when no actor will act on
     /// it — no project, queue full, actor gone — in which case the stale flag
     /// stays armed and the caller discloses the files as not refreshed.
-    #[allow(dead_code)] // 2.3b: the freshness legs in freshness.rs become the callers
     pub(super) fn enqueue(&self, cmd: ActorCommand, n: usize) -> Result<(), ()> {
         let Some(tx) = self.tx.as_ref() else {
             self.stale.mark_unqueued();
@@ -122,9 +140,12 @@ impl ActorHandle {
         }
     }
 
-    /// Block until nothing is in flight, or `timeout` passes. For tests and
-    /// shutdown — a tool call must never wait here (D1).
-    #[allow(dead_code)] // 2.3b: the freshness tests become the callers
+    /// Block until nothing is in flight, or `timeout` passes.
+    ///
+    /// Test observation only, hence compiled only for tests: a tool call must
+    /// never wait here (D1), and shutdown does not need it — `Drop` closes the
+    /// channel and joins the thread after the loop has drained it.
+    #[cfg(test)]
     pub(super) fn wait_idle(&self, timeout: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         while self.stale.pending() > 0 {
@@ -137,9 +158,19 @@ impl ActorHandle {
     }
 
     /// When the actor last finished a command (unix ms); 0 if it never has.
-    #[allow(dead_code)] // 2.3b: `get_index_status` reporting is the first caller
     pub(super) fn last_batch_finished_ms(&self) -> u64 {
         self.last_batch_finished_ms.load(Ordering::Acquire)
+    }
+
+    /// Files handed to the actor and not yet applied, skipped or dropped.
+    pub(super) fn pending(&self) -> usize {
+        self.stale.pending()
+    }
+
+    /// Count one dispatch as in flight until the guard drops. Never blocks.
+    pub(super) fn enter_query(&self) -> QueryGuard {
+        self.queries_in_flight.fetch_add(1, Ordering::AcqRel);
+        QueryGuard(Arc::clone(&self.queries_in_flight))
     }
 }
 
@@ -156,76 +187,9 @@ impl Drop for ActorHandle {
     }
 }
 
-fn unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn actor_loop(
-    root: PathBuf,
-    rx: Receiver<ActorCommand>,
-    embedding_model: Arc<Mutex<Option<EmbeddingModel>>>,
-    cache: Arc<CacheState>,
-    stale: Arc<StaleSignal>,
-    last_batch_finished_ms: Arc<AtomicU64>,
-) {
-    // Opened on first command, on this thread: a secondary never opens a
-    // write handle at all, and `rusqlite::Connection` is not `Sync`.
-    let mut write_db: Option<Database> = None;
-    while let Ok(cmd) = rx.recv() {
-        let ActorCommand::ApplyFileRefreshes { drop_rows, reindex } = cmd;
-        let n = drop_rows.len() + reindex.len();
-        if write_db.is_none() {
-            match Database::open_with_vec(&root.join(CODE_GRAPH_DIR).join("index.db")) {
-                Ok(db) => write_db = Some(db),
-                Err(e) => {
-                    tracing::warn!(
-                        "[actor] cannot open the index for writing ({e}) — {n} file(s) stay stale"
-                    );
-                    stale.applied(n);
-                    stale.mark_unqueued();
-                    continue;
-                }
-            }
-        }
-        let db = write_db.as_ref().expect("opened above");
-        // Lock order 6 → released before the level-5 cache mutexes below.
-        let model = lock_or_recover(&embedding_model, "embedding_model");
-        let applied = apply_resync_plan(db, &root, &drop_rows, &reindex, model.as_ref());
-        drop(model);
-        match applied {
-            Ok(true) => {
-                // The invalidation the synchronous refresh performed, now on
-                // the write side of the split: both caches key on paths whose
-                // line numbers just moved.
-                *lock_or_recover(&cache.cached_project_map, "cached_pmap") = None;
-                lock_or_recover(&cache.cached_module_overviews, "cached_movw").clear();
-                stale.applied(n);
-                tracing::debug!("[actor] refreshed {n} file(s)");
-            }
-            Ok(false) => {
-                // Another index run holds the run token. Nothing to retry: the
-                // next query classifies the same files `Reindex` again.
-                tracing::debug!(
-                    "[actor] refresh of {n} file(s) skipped — another index run is in flight"
-                );
-                stale.applied(n);
-                stale.mark_unqueued();
-            }
-            Err(e) => {
-                tracing::warn!("[actor] refresh of {n} file(s) failed: {e:#}");
-                stale.applied(n);
-                stale.mark_unqueued();
-            }
-        }
-        // Batch boundary (D8): the probe reads this to tell "busy with a
-        // command" from "hung". A plain store suffices — the value never
-        // flows backwards within one run.
-        last_batch_finished_ms.store(unix_ms(), Ordering::Release);
-    }
-}
-
+#[cfg(test)]
+mod fixture;
+#[cfg(test)]
+mod gate_tests;
 #[cfg(test)]
 mod tests;

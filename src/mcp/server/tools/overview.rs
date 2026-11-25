@@ -53,7 +53,7 @@ impl QueryCtx {
         // Separator-normalize BEFORE the escape checks and the prefix match: the
         // index stores `/`, so a Windows caller's `src\parser` must become
         // `src/parser` to match `get_module_exports`'s prefix (and to be the same
-        // string `ensure_file_fresh_opt` refreshes). Doing it before validation
+        // string the dispatch gate queues for a refresh). Doing it before validation
         // also makes `..\foo` reach the `../` guard instead of slipping past it.
         let raw_path = args["path"]
             .as_str()

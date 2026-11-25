@@ -5511,7 +5511,8 @@ impl fmt::Display for MyWriter {
 
 /// ensure_file_indexed must (a) be a no-op when on-disk hash matches the
 /// stored hash, and (b) actually pick up post-edit content when it doesn't.
-/// This is the contract the MCP `ensure_file_fresh_opt` wrapper relies on
+/// This is the contract the MCP queue classification
+/// (`queue_input_freshness`, daemon-query-actorization 2.3b) relies on
 /// to close the post-Edit→pre-incremental-index window.
 #[test]
 fn test_ensure_file_indexed_picks_up_post_edit_changes() {
@@ -6088,9 +6089,10 @@ fn test_is_safe_relative_path() {
 
 /// Defense-in-depth: `ensure_file_indexed` must refuse to touch a file outside
 /// the project root, whether reached by an absolute path or a `..`-escape. The
-/// MCP freshness wrapper (`ensure_file_fresh_opt`) forwards the client's raw
-/// `file_path` without `normalize_user_path`, so this leaf is what stops an
-/// unnormalized path from hashing/indexing arbitrary files into the project DB.
+/// MCP queue classification (`queue_input_freshness`) also feeds it result-set
+/// and node-file paths that never went through `normalize_user_path`, so this
+/// leaf is what stops an unnormalized path from hashing/indexing arbitrary
+/// files into the project DB.
 /// Such a path is a no-op (`Ok(false)`), like other non-indexable inputs.
 #[test]
 fn test_ensure_file_indexed_rejects_out_of_root_path() {

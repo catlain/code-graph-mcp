@@ -98,13 +98,7 @@ impl McpServer {
                     }
                     let last = *lock_or_recover(&last_request_at, "last_request_at");
                     if last.elapsed() >= std::time::Duration::from_secs(threshold) {
-                        demote_primary(
-                            &is_primary,
-                            &watcher,
-                            &promoted_db,
-                            &index_lock,
-                            threshold,
-                        );
+                        demote_primary(&is_primary, &watcher, &promoted_db, &index_lock, threshold);
                     }
                 }
             })

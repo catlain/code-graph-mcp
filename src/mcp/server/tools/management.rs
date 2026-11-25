@@ -115,6 +115,18 @@ impl McpServer {
                 }),
             );
 
+            // The project actor (2.3): `in_flight` counts the files handed
+            // to it and not yet applied, skipped or dropped; `last_batch_finished_ms`
+            // is the batch boundary the hang probe reads (D8) — busy with a
+            // command and hung differ exactly by whether it keeps advancing.
+            obj.insert(
+                "file_refresh".into(),
+                json!({
+                    "in_flight": self.actor.pending(),
+                    "last_batch_finished_ms": self.actor.last_batch_finished_ms(),
+                }),
+            );
+
             // Add indexing observability stats (skipped files, truncations)
             let stats = lock_or_recover(&self.last_index_stats, "last_index_stats").clone();
             let skipped_total = stats.files_skipped_size

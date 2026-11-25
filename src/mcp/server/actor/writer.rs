@@ -1,0 +1,129 @@
+//! The writer half of the ProjectActor: the thread that owns the write
+//! connection and applies the classified plans. Split from `actor.rs`
+//! (handle side) when the file crossed the 300-line guard — the handle and
+//! the loop were already two concerns.
+//!
+//! See `actor.rs` for the design (D1, queue policy, coalescing).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+
+use crate::embedding::model::EmbeddingModel;
+use crate::indexer::resync::apply_resync_plan;
+use crate::storage::db::Database;
+
+use super::super::{lock_or_recover, CacheState, StaleSignal, CODE_GRAPH_DIR};
+use super::gate::{coalesce, wait_for_queries};
+use super::ActorCommand;
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Everything the writer thread owns, handed over once at spawn. One struct
+/// beats eight positional arguments (clippy's 8/7 limit) and an `#[allow]`.
+pub(super) struct ActorDeps {
+    pub(super) root: PathBuf,
+    pub(super) rx: Receiver<ActorCommand>,
+    pub(super) embedding_model: Arc<Mutex<Option<EmbeddingModel>>>,
+    pub(super) cache: Arc<CacheState>,
+    pub(super) is_primary: Arc<AtomicBool>,
+    pub(super) stale: Arc<StaleSignal>,
+    pub(super) last_batch_finished_ms: Arc<AtomicU64>,
+    pub(super) queries_in_flight: Arc<AtomicUsize>,
+}
+
+pub(super) fn actor_loop(deps: ActorDeps) {
+    let ActorDeps {
+        root,
+        rx,
+        embedding_model,
+        cache,
+        is_primary,
+        stale,
+        last_batch_finished_ms,
+        queries_in_flight,
+    } = deps;
+    // Opened on first command, on this thread: a secondary never opens a
+    // write handle at all, and `rusqlite::Connection` is not `Sync`.
+    let mut write_db: Option<Database> = None;
+    while let Ok(cmd) = rx.recv() {
+        let ActorCommand::ApplyFileRefreshes { drop_rows, reindex } = cmd;
+        let n = drop_rows.len() + reindex.len();
+        // Re-read per command: `queue_plan` checks the role when it enqueues,
+        // but idle demotion (idle.rs) flips the flag from another thread, and
+        // a plan that was queued by a primary must not be written by the
+        // secondary it became. The files stay marked, so whichever instance
+        // is primary next classifies them again.
+        if !is_primary.load(Ordering::Acquire) {
+            tracing::debug!("[actor] no longer primary — {n} file(s) left for the next primary");
+            stale.applied(n);
+            stale.mark_unqueued();
+            continue;
+        }
+        if write_db.is_none() {
+            match Database::open_with_vec(&root.join(CODE_GRAPH_DIR).join("index.db")) {
+                Ok(db) => write_db = Some(db),
+                Err(e) => {
+                    tracing::warn!(
+                        "[actor] cannot open the index for writing ({e}) — {n} file(s) stay stale"
+                    );
+                    stale.applied(n);
+                    stale.mark_unqueued();
+                    continue;
+                }
+            }
+        }
+        let db = write_db.as_ref().expect("opened above");
+        // D1 from the write side: a query that classified these files is still
+        // reading the state it classified. Let it finish, or one call reads a
+        // node from before the refresh and its edges from after it.
+        wait_for_queries(&queries_in_flight);
+        // Queries that arrived while waiting classified the same files again
+        // and queued them. What is already current costs nothing to skip.
+        let (drop_rows, reindex) = coalesce(db, drop_rows, reindex);
+        if drop_rows.is_empty() && reindex.is_empty() {
+            stale.applied(n);
+            last_batch_finished_ms.store(unix_ms(), Ordering::Release);
+            continue;
+        }
+        // Lock order 6 → released before the level-5 cache mutexes below.
+        let model = lock_or_recover(&embedding_model, "embedding_model");
+        let applied = apply_resync_plan(db, &root, &drop_rows, &reindex, model.as_ref());
+        drop(model);
+        match applied {
+            Ok(true) => {
+                // The invalidation the synchronous refresh performed, now on
+                // the write side of the split: both caches key on paths whose
+                // line numbers just moved.
+                *lock_or_recover(&cache.cached_project_map, "cached_pmap") = None;
+                lock_or_recover(&cache.cached_module_overviews, "cached_movw").clear();
+                stale.applied(n);
+                tracing::debug!("[actor] refreshed {n} file(s)");
+            }
+            Ok(false) => {
+                // Another index run holds the run token. Nothing to retry: the
+                // next query classifies the same files `Reindex` again.
+                tracing::debug!(
+                    "[actor] refresh of {n} file(s) skipped — another index run is in flight"
+                );
+                stale.applied(n);
+                stale.mark_unqueued();
+            }
+            Err(e) => {
+                tracing::warn!("[actor] refresh of {n} file(s) failed: {e:#}");
+                stale.applied(n);
+                stale.mark_unqueued();
+            }
+        }
+        // Batch boundary (D8): the probe reads this to tell "busy with a
+        // command" from "hung". A plain store suffices — the value never
+        // flows backwards within one run.
+        last_batch_finished_ms.store(unix_ms(), Ordering::Release);
+    }
+}

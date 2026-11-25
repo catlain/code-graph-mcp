@@ -796,6 +796,8 @@ fn release_profile_must_unwind_for_catch_unwind_defense() {
 /// `get_module_exports`. A Windows client echoing back `src\mod_0.ts` refreshed
 /// the right file and then missed the index (which stores `src/mod_0.ts`),
 /// answering `File 'src\mod_0.ts' not found in index` for an indexed file.
+/// (That wrapper is gone — 2.3b queues freshness on the ProjectActor — but the
+/// entry-normalize rule it motivated stands for every path-taking tool.)
 ///
 /// Deliberately NOT `#[cfg(windows)]`. The forward-slash leg is the cross-
 /// platform contract and runs everywhere — it is what catches a normalization

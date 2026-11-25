@@ -3,8 +3,8 @@
 // `COUNT_RANGES` instead of restating its numbers. Everything else in here
 // stays `pub(super)`.
 pub(crate) mod helpers;
-mod tools;
 mod query_ctx;
+mod tools;
 
 pub(crate) use query_ctx::{QueryCtx, StaleSignal};
 
@@ -12,6 +12,7 @@ use helpers::*;
 
 use anyhow::{anyhow, Result};
 use serde_json::json;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,8 +36,9 @@ mod backfill;
 mod freshness;
 mod idle;
 use actor::ActorHandle;
-use freshness::RESULT_REFRESH_TOOLS;
-use query_ctx::INPUT_REFRESH_TOOLS;
+use freshness::{
+    collect_result_paths, input_candidates, FreshnessDisclosure, RESULT_REFRESH_TOOLS,
+};
 
 pub const INSTRUCTIONS_QUIET: &str = "code-graph-mcp ready: `code-graph-mcp callgraph X` / `impact X` / `affected <files>` / `refs X` / `show X` / `overview <dir>`; all commands: `code-graph-mcp --help`.";
 
@@ -623,8 +625,12 @@ impl McpServer {
         let db = Self::open_db_for_role(&db_path, is_primary)?;
         let cache = Arc::new(CacheState::new());
         let stale = Arc::new(StaleSignal::new());
+        // One flag for the server and its actor: the actor re-reads it per
+        // command, so it must be the same atomics the demotion path flips.
+        let is_primary_flag = Arc::new(AtomicBool::new(is_primary));
         let actor = ActorHandle::spawn(
             Some(project_root),
+            Arc::clone(&is_primary_flag),
             Arc::clone(&embedding_model),
             Arc::clone(&cache),
             Arc::clone(&stale),
@@ -647,7 +653,7 @@ impl McpServer {
             actor,
             last_index_stats: Mutex::new(IndexStats::default()),
             metrics: Mutex::new(super::metrics::SessionMetrics::new()),
-            is_primary: Arc::new(AtomicBool::new(is_primary)),
+            is_primary: is_primary_flag,
             _index_lock: Arc::new(Mutex::new(index_lock)),
             promoted_db: Arc::new(Mutex::new(None)),
             last_promotion_attempt: Mutex::new(std::time::Instant::now()),
@@ -788,6 +794,7 @@ impl McpServer {
         // No project: nothing to refresh, `enqueue` reports "not queued".
         let actor = ActorHandle::spawn(
             None,
+            Arc::new(AtomicBool::new(true)),
             Arc::clone(&embedding_model),
             Arc::clone(&cache),
             Arc::clone(&stale),
@@ -830,6 +837,7 @@ impl McpServer {
         let stale = Arc::new(StaleSignal::new());
         let actor = ActorHandle::spawn(
             Some(project_root),
+            Arc::new(AtomicBool::new(true)),
             Arc::clone(&embedding_model),
             Arc::clone(&cache),
             Arc::clone(&stale),
@@ -2455,13 +2463,6 @@ impl McpServer {
     fn handle_tool(&self, name: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
         let start = std::time::Instant::now();
         let result = self.dispatch_tool(name, args);
-        // FRS-2: tools without a `file_path` argument get result-set freshness here.
-        let result = match result {
-            Ok(value) if RESULT_REFRESH_TOOLS.contains(&name) => {
-                Ok(self.refresh_result_set(name, args, value))
-            }
-            other => other,
-        };
         let elapsed = start.elapsed();
         let err_msg = result.as_ref().err().map(|e| e.to_string());
         let err_kind = err_msg.as_deref().map(ErrKind::classify);
@@ -2704,8 +2705,12 @@ impl McpServer {
     /// Route arms that bypass the gate: the watch lifecycle tools and
     /// `rebuild_index` manage indexing themselves, `get_index_status` only
     /// observes.
-    const ADMIN_TOOLS: &[&str] =
-        &["start_watch", "stop_watch", "get_index_status", "rebuild_index"];
+    const ADMIN_TOOLS: &[&str] = &[
+        "start_watch",
+        "stop_watch",
+        "get_index_status",
+        "rebuild_index",
+    ];
 
     fn dispatch_tool(&self, name: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
         // An unrecognized name never reaches the gate: it fails fast with the
@@ -2718,30 +2723,15 @@ impl McpServer {
         if !gated && !Self::ADMIN_TOOLS.contains(&name) {
             return Err(anyhow::anyhow!("Unknown tool: {}", name));
         }
+        // CON-01: the gate and the handler must agree on what "skip indexing"
+        // means, so this is the one place the flag is read.
+        let skip = should_skip_indexing(args)?;
         // Unified freshness gate (daemon-query-actorization 2.1): every data
         // tool ensures the index exactly once, before its handler runs; the
         // handler bodies below no longer call ensure_indexed themselves. This
         // is the seam the read/write split lands on in the steps that follow.
-        if gated && !should_skip_indexing(args)? {
+        if gated && !skip {
             self.ensure_indexed()?;
-        }
-
-        // (2.2 transitional) Query-time single-file freshness for the tools now
-        // living on QueryCtx: their handlers can no longer reach the write-path
-        // helper. 2.3 replaces this with the hash-compare / actor-enqueue split.
-        // The helper normalizes internally (idempotent belt-and-braces), so raw
-        // arg values are correct here. Nested calls (module_overview folding
-        // find_dead_code) never pass through dispatch; the parent's refresh
-        // already covered the shared path (re-fresh is a hash no-op).
-        if !should_skip_indexing(args)? {
-            let fresh: Option<&str> = INPUT_REFRESH_TOOLS
-                .iter()
-                .find(|(tool, _)| *tool == name)
-                .and_then(|(_, key)| args.get(*key))
-                .and_then(serde_json::Value::as_str);
-            if let Some(path) = fresh {
-                self.ensure_file_fresh_opt(Some(path))?;
-            }
         }
         // `Type::method` → the index's `Type.method`, once, for every tool that
         // takes a symbol, unless the index stores the `::` spelling; and a
@@ -2765,13 +2755,32 @@ impl McpServer {
             }
         }
         let args = canonical.as_ref().unwrap_or(args);
-        match name {
+
+        // From here to the end of the call this dispatch is "in flight": the
+        // actor lets it finish reading the state it classified before it
+        // writes (D1 — the query never waits, the write does).
+        let _dispatch = self.actor.enter_query();
+
+        // Freshness is detected here, once, for every tool that has a stake in
+        // it — in the handlers it was three copies of the same call, each with
+        // its own idea of the path.
+        let mut handled = HashSet::new();
+        let mut disclosure = FreshnessDisclosure::default();
+        let mut stale_inputs = HashSet::new();
+        if !skip {
+            let candidates = input_candidates(self, name, args);
+            disclosure.merge(self.queue_input_freshness(
+                &candidates,
+                &mut handled,
+                &mut stale_inputs,
+            ));
+        }
+
+        let value = match name {
             "semantic_code_search" => self.tool_semantic_search(args),
             "get_call_graph" => self.query_ctx()?.tool_get_call_graph(args),
-            "find_http_route" | "trace_http_chain" => {
-                self.query_ctx()?.tool_trace_http_chain(args)
-            }
-            "get_ast_node" | "read_snippet" => self.tool_get_ast_node(args),
+            "find_http_route" | "trace_http_chain" => self.query_ctx()?.tool_trace_http_chain(args),
+            "get_ast_node" | "read_snippet" => self.tool_get_ast_node(args, &stale_inputs),
             "start_watch" => self.tool_start_watch(),
             "stop_watch" => self.tool_stop_watch(),
             "get_index_status" => self.tool_get_index_status(),
@@ -2784,7 +2793,16 @@ impl McpServer {
             "find_references" => self.tool_find_references(args),
             "find_dead_code" => self.query_ctx()?.tool_find_dead_code(args),
             _ => Err(anyhow!("Unknown tool: {}", name)),
+        }?;
+
+        // The result-set leg: the files this answer cites, to the scan cap and
+        // the budget. It runs after the route because only now are they known.
+        if !skip && RESULT_REFRESH_TOOLS.contains(&name) {
+            let mut paths = Vec::new();
+            collect_result_paths(&value, &mut paths);
+            disclosure.merge(self.queue_result_freshness(&paths, &mut handled));
         }
+        Ok(disclosure.attach(value))
     }
 }
 
@@ -3662,8 +3680,8 @@ function handleLogin(req: Request) {
 
     /// `semantic_code_search` is the most-called tool and was the one whose
     /// response could not carry the disclosure: its confident-hybrid path
-    /// returned a bare JSON array, and `note_ignored_arguments` /
-    /// `refresh_result_set` both attach through `as_object_mut()` (audit
+    /// returned a bare JSON array, and `note_ignored_arguments` / the dispatch
+    /// gate's `freshness` disclosure both attach through `as_object_mut()` (audit
     /// 2026-08-16 P1-10). This drives the real dispatch and asserts the envelope
     /// AND the disclosure.
     ///
@@ -6637,13 +6655,19 @@ app.post('/api/login', handleLogin);
 
         // A: primary from start (holds the flock via its own _index_lock).
         let a = McpServer::from_project_root(project.path()).unwrap();
-        assert!(a.is_primary(), "precondition: fresh project must be primary");
+        assert!(
+            a.is_primary(),
+            "precondition: fresh project must be primary"
+        );
         std::fs::write(project.path().join("beta.rs"), "fn beta_fn() {}\n").unwrap();
 
         // B: same project from a second handle — must stay secondary while A
         // holds the lock.
         let mut b = McpServer::from_project_root(project.path()).unwrap();
-        assert!(!b.is_primary(), "precondition: held lock must force secondary");
+        assert!(
+            !b.is_primary(),
+            "precondition: held lock must force secondary"
+        );
         b.timing.promotion_retry = std::time::Duration::ZERO;
 
         // A demotes — exactly what the idle checker thread does after the
@@ -6868,8 +6892,13 @@ app.post('/api/login', handleLogin);
         (payload, line)
     }
 
+    /// 2.3b: the first call after an edit classifies the files its result
+    /// cites, queues what changed, and answers from the index it has — with a
+    /// `freshness` object saying so. The re-index lands on the actor once that
+    /// call is out of the way (D1: no tool call ever waits for a write), and
+    /// the next call reads the refreshed index and carries no disclosure.
     #[test]
-    fn test_result_set_refresh_answers_with_post_edit_line_numbers() {
+    fn test_result_set_freshness_queues_on_the_first_call_and_answers_fresh_on_the_next() {
         let project = TempDir::new().unwrap();
         let file = project.path().join("a.rs");
         std::fs::write(&file, "fn frs_two_target() {}\n").unwrap();
@@ -6881,80 +6910,81 @@ app.post('/api/login', handleLogin);
 
         close_other_freshness_paths(&mut server);
         // Edit pushes the symbol down three lines — exactly the "Edit then ask"
-        // sequence that used to be answered from the pre-edit index.
+        // sequence that used to be answered from the pre-edit index, silently.
         std::fs::write(&file, "\n\n\nfn frs_two_target() {}\n").unwrap();
 
+        let (payload, queued) = ast_search_first_line(&server, "frs_two_target");
+        assert_eq!(
+            queued,
+            Some(1),
+            "the first call answers from the index it has: {payload}"
+        );
+        assert_eq!(
+            payload["freshness"]["reindex_queued"],
+            json!(1),
+            "{payload}"
+        );
+        assert!(
+            payload["freshness"]["note"]
+                .as_str()
+                .unwrap_or("")
+                .contains("call again"),
+            "the note says what to do: {payload}"
+        );
+
+        // No second call needed for the write: the actor applies what the first
+        // one queued as soon as that call is out of the way.
+        assert!(
+            server.actor.wait_idle(std::time::Duration::from_secs(10)),
+            "the queued file is applied without another call"
+        );
         let (payload, after) = ast_search_first_line(&server, "frs_two_target");
         assert_eq!(
             after,
             Some(4),
-            "result-set refresh must re-index the edited file and re-run the query: {payload}"
+            "the next call reads the refreshed index: {payload}"
         );
         assert!(
             payload.get("freshness").is_none(),
-            "a fully refreshed result needs no staleness disclosure: {payload}"
+            "a fresh answer carries no disclosure: {payload}"
         );
     }
 
-    /// CON-10. `get_ast_node(node_id)` is the one read surface that returns a
-    /// source WINDOW cut from the live file — `read_source_context` opens the
-    /// current bytes and takes `start_line - context .. end_line + context` — and
-    /// it took those offsets from a possibly pre-edit index row. It reached
-    /// neither freshness mechanism: `ensure_file_fresh_opt` fires only on the
-    /// `file_path` branch (the source comment reasoned a node_id lookup "has no
-    /// path to refresh against", though the row it reads carries the path), and
-    /// `get_ast_node` was absent from `RESULT_REFRESH_TOOLS`.
-    ///
-    /// So an insertion above the symbol returned a window of unrelated code
-    /// labelled as that symbol's source, at the branch's default context_lines=3.
-    /// Silent: the fallback to the stored `code_content` only triggers when the
-    /// file cannot be read at all, and a shifted file reads fine.
+    /// 2.3b, the asynchronous form of CON-10: a by-id call never re-indexes in
+    /// the call, so it must never cut the CURRENT file at the PRE-EDIT line
+    /// numbers either. For a file queued this call it answers from the stored
+    /// snapshot (pre-edit line numbers, pre-edit source) and says so; the next
+    /// call reads the refreshed index, and its line numbers agree with a by-name
+    /// lookup in the same file.
     #[test]
-    fn test_get_ast_node_by_id_refreshes_before_slicing_live_bytes() {
+    fn test_get_ast_node_by_id_never_slices_pre_edit_offsets_from_post_edit_bytes() {
         let project = TempDir::new().unwrap();
-        let file = project.path().join("a.rs");
-        std::fs::write(
-            &file,
-            "fn con10_alpha() -> i32 { 1 }\nfn con10_target() -> i32 { con10_alpha() }\n",
-        )
-        .unwrap();
+        let file = project.path().join("con10.rs");
+        std::fs::write(&file, "fn con10_target() {}\n").unwrap();
         let mut server = McpServer::new_test_with_project(project.path());
         server.ensure_indexed().unwrap();
-
-        let req = tool_call_json(
-            "get_ast_node",
-            json!({ "symbol_name": "con10_target", "file_path": "a.rs" }),
-        );
-        let resp = server.handle_message(&req).unwrap().unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
-        let text = parsed["result"]["content"][0]["text"].as_str().unwrap();
-        let by_name: serde_json::Value = serde_json::from_str(text).unwrap();
-        let node_id = by_name["node_id"]
-            .as_i64()
-            .unwrap_or_else(|| panic!("no node_id in {by_name}"));
-        assert_eq!(
-            by_name["start_line"].as_i64(),
-            Some(2),
-            "precondition: indexed at line 2"
-        );
-
+        let removed_id = server
+            .db
+            .conn()
+            .query_row(
+                "SELECT id FROM nodes WHERE name = 'con10_target'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
         close_other_freshness_paths(&mut server);
-        // Ten lines inserted ABOVE the symbol — the ordinary "add a helper, then
-        // ask about the function below it" sequence.
-        let body = std::fs::read_to_string(&file).unwrap();
-        let pad: String = (0..10).map(|i| format!("// pad {i}\n")).collect();
-        std::fs::write(&file, format!("{pad}{body}")).unwrap();
 
-        let req = tool_call_json(
-            "get_ast_node",
-            json!({ "node_id": node_id, "context_lines": 3 }),
-        );
-        let resp = server.handle_message(&req).unwrap().unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
-        let text = parsed["result"]["content"][0]["text"].as_str().unwrap();
-        let by_id: serde_json::Value = serde_json::from_str(text).unwrap();
+        // Ten blank lines inserted ABOVE the symbol: its stored start_line is
+        // 1, the live one is further down, and a window cut live at the stored
+        // offsets would return padding under the symbol's name.
+        std::fs::write(
+            &file,
+            format!("{}fn con10_target() {{}}\n", "\n".repeat(10)),
+        )
+        .unwrap();
 
-        let code = by_id["code_content"].as_str().unwrap_or("");
+        let by_id = ast_node_call(&server, json!({"node_id": removed_id, "context_lines": 0}));
+        let code = by_id["code_content"].as_str().unwrap_or_default();
         assert!(
             code.contains("con10_target"),
             "the returned source window does not contain the symbol it claims to describe — it \
@@ -6963,9 +6993,35 @@ app.post('/api/login', handleLogin);
         );
         assert_eq!(
             by_id["start_line"].as_i64(),
-            Some(12),
-            "start_line must reflect the edited file (symbol moved down 10 lines): {by_id}"
+            Some(1),
+            "the snapshot's line numbers, said to be pre-edit: {by_id}"
         );
+        assert_eq!(by_id["freshness"]["reindex_queued"], json!(1), "{by_id}");
+
+        assert!(
+            server.actor.wait_idle(std::time::Duration::from_secs(10)),
+            "the queued file is applied without another call"
+        );
+        let by_id = ast_node_call(&server, json!({"node_id": removed_id, "context_lines": 0}));
+        let code = by_id["code_content"].as_str().unwrap_or_default();
+        assert!(
+            code.contains("con10_target"),
+            "the returned source window does not contain the symbol it claims to describe; \
+             code_content was:\n{code}\nfull response: {by_id}"
+        );
+        let by_name = ast_node_call(
+            &server,
+            json!({"symbol_name": "con10_target", "file_path": "con10.rs"}),
+        );
+        assert_eq!(
+            by_id["start_line"], by_name["start_line"],
+            "after the refresh the id and the name must agree on where the symbol is: {by_id} vs {by_name}"
+        );
+        assert!(
+            by_id["start_line"].as_i64().unwrap_or(0) > 1,
+            "and that is not the pre-edit line any more: {by_id}"
+        );
+        assert!(by_id.get("freshness").is_none(), "{by_id}");
     }
 
     /// Helper: one `get_ast_node` call, parsed.
@@ -6979,80 +7035,112 @@ app.post('/api/login', handleLogin);
         serde_json::from_str(text).unwrap()
     }
 
-    /// The refresh renumbers the file's nodes, so the id the caller passed is
-    /// dead. Saying nothing would leave them holding an id that may already name
-    /// a different symbol.
-    #[test]
-    fn test_get_ast_node_by_id_discloses_that_the_id_was_renumbered() {
-        let project = TempDir::new().unwrap();
-        let file = project.path().join("a.rs");
-        std::fs::write(&file, "fn con10_disclose() -> i32 { 7 }\n").unwrap();
-        let mut server = McpServer::new_test_with_project(project.path());
-        server.ensure_indexed().unwrap();
-
-        let by_name = ast_node_call(
-            &server,
-            json!({ "symbol_name": "con10_disclose", "file_path": "a.rs" }),
-        );
-        let node_id = by_name["node_id"].as_i64().unwrap();
-
-        close_other_freshness_paths(&mut server);
-        std::fs::write(&file, "\n\n\nfn con10_disclose() -> i32 { 7 }\n").unwrap();
-
-        let out = ast_node_call(&server, json!({ "node_id": node_id }));
-        assert_eq!(
-            out["node_id_renumbered"],
-            json!(true),
-            "a refresh that renumbered the file's nodes must say so: {out}"
-        );
-        assert_eq!(
-            out["start_line"].as_i64(),
-            Some(4),
-            "and the answer itself must be the post-edit one: {out}"
-        );
+    /// Helper: any tool call, parsed — the object the tool returned, with the
+    /// `freshness` disclosure the dispatch attached to it.
+    fn tool_json(server: &McpServer, tool: &str, args: serde_json::Value) -> serde_json::Value {
+        let resp = server
+            .handle_message(&tool_call_json(tool, args))
+            .unwrap()
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        let text = parsed["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
     }
 
-    /// The reason re-resolution goes by IDENTITY and not by id. `nodes.id` is a
-    /// rowid alias with no AUTOINCREMENT, so ids freed by the re-index's delete
-    /// are handed back out — a stale id can land on a different symbol in the
-    /// same file. Asking for a symbol the edit DELETED must report it gone, not
-    /// silently answer about whatever now holds that id.
+    /// 2.3b: there is no in-call re-index, so there is no in-call renumbering
+    /// to disclose either (design S3). What the call does say is that the
+    /// node's file was queued; the id stays the caller's, and the next call
+    /// reads the refreshed index with it.
     #[test]
-    fn test_get_ast_node_by_id_never_answers_about_a_different_symbol() {
+    fn test_get_ast_node_by_id_discloses_the_queued_refresh_and_never_renumbers_in_call() {
         let project = TempDir::new().unwrap();
-        let file = project.path().join("a.rs");
-        std::fs::write(
-            &file,
-            "fn con10_removed() -> i32 { 1 }\nfn con10_kept() -> i32 { 2 }\n",
-        )
-        .unwrap();
+        let file = project.path().join("con10.rs");
+        std::fs::write(&file, "fn con10_target() {}\n").unwrap();
         let mut server = McpServer::new_test_with_project(project.path());
         server.ensure_indexed().unwrap();
+        let removed_id = server
+            .db
+            .conn()
+            .query_row(
+                "SELECT id FROM nodes WHERE name = 'con10_target'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        close_other_freshness_paths(&mut server);
 
-        let removed_id = ast_node_call(
-            &server,
-            json!({ "symbol_name": "con10_removed", "file_path": "a.rs" }),
-        )["node_id"]
-            .as_i64()
+        // Three lines inserted ABOVE the symbol: stored start_line 1, live 4.
+        std::fs::write(&file, "\n\n\nfn con10_target() {}\n").unwrap();
+
+        let by_id = ast_node_call(&server, json!({"node_id": removed_id}));
+        assert_eq!(by_id["node_id"], json!(removed_id), "{by_id}");
+        assert_eq!(
+            by_id["start_line"].as_i64(),
+            Some(1),
+            "the snapshot's line numbers, said to be pre-edit: {by_id}"
+        );
+        assert_eq!(by_id["freshness"]["reindex_queued"], json!(1), "{by_id}");
+        assert!(
+            by_id.get("node_id_renumbered").is_none(),
+            "nothing was re-indexed in this call, so nothing was renumbered: {by_id}"
+        );
+
+        assert!(
+            server.actor.wait_idle(std::time::Duration::from_secs(10)),
+            "the queued file is applied without another call"
+        );
+        let by_id = ast_node_call(&server, json!({"node_id": removed_id}));
+        assert_eq!(
+            by_id["start_line"].as_i64(),
+            Some(4),
+            "start_line must reflect the edited file (symbol moved down 3 lines): {by_id}"
+        );
+        assert_eq!(
+            by_id["name"], "con10_target",
+            "same id, same symbol: {by_id}"
+        );
+        assert!(
+            by_id.get("node_id_renumbered").is_none(),
+            "a fresh file is not re-indexed, so the id is not renumbered: {by_id}"
+        );
+        assert!(by_id.get("freshness").is_none(), "{by_id}");
+    }
+
+    /// 2.3b: a by-id call answers the symbol the id named when it was issued,
+    /// read from the stored snapshot — there is no in-call re-index whose
+    /// renumbering could make it answer about a different symbol. What the call
+    /// does not cover is the NEXT call: once the file is re-indexed without the
+    /// symbol, its id may be inherited by another row (SURF-16). That gap is
+    /// disclosed rather than resolved (design S3) and is 2.4's subject; this
+    /// test pins the first call.
+    #[test]
+    fn test_get_ast_node_by_id_answers_the_symbol_the_id_named_from_the_snapshot() {
+        let project = TempDir::new().unwrap();
+        let file = project.path().join("con10.rs");
+        std::fs::write(&file, "fn con10_removed() {}\nfn con10_kept() {}\n").unwrap();
+        let mut server = McpServer::new_test_with_project(project.path());
+        server.ensure_indexed().unwrap();
+        let removed_id = server
+            .db
+            .conn()
+            .query_row(
+                "SELECT id FROM nodes WHERE name = 'con10_removed'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
             .unwrap();
 
         close_other_freshness_paths(&mut server);
-        // The edit deletes the symbol the caller is holding an id for.
-        std::fs::write(&file, "fn con10_kept() -> i32 { 2 }\n").unwrap();
+        // Delete the symbol, so that the id — rowid alias, no AUTOINCREMENT —
+        // would be inherited by the next row once the file is re-indexed.
+        std::fs::write(&file, "fn con10_kept() {}\n").unwrap();
 
-        let out = ast_node_call(&server, json!({ "node_id": removed_id }));
-        assert_ne!(
-            out["name"],
-            json!("con10_kept"),
-            "answered about a DIFFERENT symbol than the node_id named — this is the rowid-reuse \
-             hazard that identity re-resolution exists to prevent: {out}"
-        );
+        let by_id = ast_node_call(&server, json!({"node_id": removed_id}));
         assert_eq!(
-            out["error"],
-            json!("Symbol no longer present after refresh"),
-            "a deleted symbol must be reported gone, with the name it had: {out}"
+            by_id["name"], "con10_removed",
+            "a node_id must resolve to the symbol it named when issued: {by_id}"
         );
-        assert_eq!(out["name"], json!("con10_removed"), "{out}");
+        assert_eq!(by_id["freshness"]["reindex_queued"], json!(1), "{by_id}");
     }
 
     /// Helper: one `find_references` call, parsed.
@@ -7066,15 +7154,14 @@ app.post('/api/login', handleLogin);
         serde_json::from_str(text).unwrap()
     }
 
-    /// SURF-16 (audit 2026-09-07). `find_references` is the SECOND node_id
-    /// surface and it did not follow CON-10's rule: it read the name from the
-    /// caller's id, then let the result-set refresh re-index the file (the
-    /// references usually live in it) and re-ran the rollup with the same,
-    /// now-reused id. The envelope kept the original name and listed another
-    /// symbol's references — a rename audit's worst possible failure mode,
-    /// because it looks like an answer.
+    /// 2.3b: no in-call re-index, so no identity re-resolution — the by-id
+    /// answer is the symbol the id named when issued, read from the stored
+    /// snapshot, and the call queues the file(s) its answer stands on (the
+    /// target's through the id, the references' through the result). A
+    /// `node_id_renumbered` / `node_id_now` disclosure belongs to the re-run
+    /// that no longer happens.
     #[test]
-    fn test_find_references_by_id_answers_the_symbol_the_id_named_before_the_refresh() {
+    fn test_find_references_by_id_answers_the_snapshot_and_queues_the_files_behind_it() {
         let project = TempDir::new().unwrap();
         let file = project.path().join("a.rs");
         std::fs::write(
@@ -7084,257 +7171,203 @@ app.post('/api/login', handleLogin);
         .unwrap();
         let mut server = McpServer::new_test_with_project(project.path());
         server.ensure_indexed().unwrap();
-
-        let node_id = ast_node_call(
-            &server,
-            json!({ "symbol_name": "surf16_helper", "file_path": "a.rs" }),
-        )["node_id"]
-            .as_i64()
+        let helper_id = server
+            .db
+            .conn()
+            .query_row(
+                "SELECT id FROM nodes WHERE name = 'surf16_helper'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
             .unwrap();
 
         close_other_freshness_paths(&mut server);
-        // Two functions inserted ABOVE: the re-index assigns their ids first, so
-        // the id the caller is holding lands on one of them. `zeta_b` calls
-        // `zeta_a`, so the reused id has a reference set that is distinguishable
-        // from `surf16_helper`'s — inserting unreferenced functions would make
-        // the bug read as an empty list, which is also what a broken query
-        // looks like.
-        let body = std::fs::read_to_string(&file).unwrap();
+        // A line above pushes BOTH functions down: the helper to line 2, the
+        // reference inside surf16_main to line 3.
         std::fs::write(
             &file,
-            format!("fn surf16_zeta_a() {{}}\nfn surf16_zeta_b() {{ surf16_zeta_a(); }}\n{body}"),
+            "\nfn surf16_helper() {}\nfn surf16_main() { surf16_helper(); }\n",
         )
         .unwrap();
 
-        let out = find_refs_call(&server, json!({ "node_id": node_id }));
-        assert_eq!(
-            out["symbol"],
-            json!("surf16_helper"),
-            "the envelope names the symbol the caller's id pointed at: {out}"
+        let out = tool_json(
+            &server,
+            "find_references",
+            json!({"node_id": helper_id, "include_tests": false}),
         );
-        let names: Vec<&str> = out["references"]
+        assert_eq!(out["symbol"], "surf16_helper", "{out}");
+        let names: Vec<serde_json::Value> = out["references"]
             .as_array()
-            .unwrap_or_else(|| panic!("no references array: {out}"))
-            .iter()
-            .map(|r| r["name"].as_str().unwrap_or(""))
-            .collect();
+            .map(|refs| refs.iter().map(|r| r["name"].clone()).collect())
+            .unwrap_or_default();
+        assert_eq!(names, vec![json!("surf16_main")], "{out}");
+        assert_eq!(
+            out["references"][0]["start_line"],
+            json!(2),
+            "the snapshot's line numbers, read before any write: {out}"
+        );
+        assert!(
+            out.get("node_id_renumbered").is_none() && out.get("node_id_now").is_none(),
+            "nothing was re-indexed in this call: {out}"
+        );
+        assert_eq!(
+            out["freshness"]["reindex_queued"],
+            json!(1),
+            "one file stands behind this answer, queued once: {out}"
+        );
+    }
+
+    /// 2.3b: both files behind a by-id answer — the target's own (through the
+    /// id) and the reference's (through the result) — are classified and queued
+    /// by the same call, and the answer is the stored snapshot. The old test
+    /// survived a synchronous re-run of the result set on top of the refresh;
+    /// neither happens in a call any more. What it does not cover is the id
+    /// across the apply (rowids are reused — SURF-16); that is disclosed, not
+    /// resolved (design S3), and is 2.4's subject.
+    #[test]
+    fn test_find_references_by_id_queues_the_target_and_reference_files_and_answers_the_snapshot() {
+        let project = TempDir::new().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::write(
+            project.path().join("z_target.rs"),
+            "pub fn surf32_helper() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("a_ref.rs"),
+            "fn surf32_caller() { surf32_helper(); }\n",
+        )
+        .unwrap();
+        let mut server = McpServer::new_test_with_project(project.path());
+        server.ensure_indexed().unwrap();
+        let helper_id = server
+            .db
+            .conn()
+            .query_row(
+                "SELECT id FROM nodes WHERE name = 'surf32_helper'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+
+        close_other_freshness_paths(&mut server);
+        // Both files change; the target's gains two symbols ABOVE the helper.
+        std::fs::write(
+            project.path().join("z_target.rs"),
+            "pub fn surf32_zeta_a() {}\npub fn surf32_zeta_b() { surf32_helper(); }\nfn surf32_helper() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("a_ref.rs"),
+            "\nfn surf32_caller() { surf32_helper(); }\n",
+        )
+        .unwrap();
+
+        let out = tool_json(
+            &server,
+            "find_references",
+            json!({"node_id": helper_id, "include_tests": false}),
+        );
+        assert_eq!(out["symbol"], "surf32_helper", "{out}");
+        let names: Vec<serde_json::Value> = out["references"]
+            .as_array()
+            .map(|refs| refs.iter().map(|r| r["name"].clone()).collect())
+            .unwrap_or_default();
         assert_eq!(
             names,
-            vec!["surf16_main"],
-            "`surf16_helper` is called only by `surf16_main`. Any other list means the \
-             rollup ran against a REUSED id: {out}"
+            vec![json!("surf32_caller")],
+            "the stored snapshot knows nothing of the new zeta_b yet: {out}"
         );
         assert_eq!(
-            out["node_id_renumbered"],
-            json!(true),
-            // `get_ast_node` reports the same FACT under different keys
-            // (`note`, and no live id) because it is not re-dispatched and can
-            // answer with the renumbered node directly. `freshness_parity.rs`
-            // has no guard tying the two spellings together (delta review
-            // round 4, 2026-09-07).
-            "the id the caller passed is dead: {out}"
+            out["references"][0]["start_line"],
+            json!(1),
+            "pre-edit line: {out}"
         );
-        assert!(
-            out["node_id_now"].as_i64().is_some_and(|id| id != node_id),
-            "and the LIVE id must be handed back, because this envelope publishes \
-             no other id for the target: {out}"
+        assert_eq!(
+            out["freshness"]["reindex_queued"],
+            json!(2),
+            "both files behind the answer are queued: {out}"
         );
-        // Every key the note NAMES must exist in the envelope it is attached to.
-        // Three review rounds in a row found a note pointing at something the
-        // response does not carry ("use the node_id in this response" when the
-        // only ids belong to callers; `get_ast_node(symbol_name, file_path)`
-        // when neither is published). A rename of `node_id_now` in the note
-        // alone would otherwise stay green (delta review round 4, 2026-09-07).
-        assert_named_keys_exist(&out, "node_id_renumbered_note");
 
-        // Anti-vacuity: the id really was reused, so the assertion above is
-        // about identity re-resolution and not about an index that happened to
-        // keep the numbering. Read last, so this probe is not the refresh.
-        let shown = ast_node_call(&server, json!({ "node_id": node_id }));
-        assert_ne!(
-            shown["name"],
-            json!("surf16_helper"),
-            "fixture precondition: node_id {node_id} must have been reused by another symbol: {shown}"
+        // And both really reach the index, with no further call.
+        assert!(
+            server.actor.wait_idle(std::time::Duration::from_secs(10)),
+            "the queued files are applied without another call"
         );
+        let mut stmt = server
+            .db
+            .conn()
+            .prepare(
+                "SELECT n.name FROM nodes n JOIN files f ON f.id = n.file_id \
+                 WHERE f.path LIKE '%z_target.rs' AND n.name != '<module>' ORDER BY n.name",
+            )
+            .unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(names, ["surf32_helper", "surf32_zeta_a", "surf32_zeta_b"]);
     }
 
-    /// SURF-32 / the SURF-16 pre-ship blocker. `find_references` is in
-    /// `RESULT_REFRESH_TOOLS`, so `refresh_result_set` re-dispatches it with the
-    /// caller's ORIGINAL args when any result file was stale. Re-resolving the
-    /// node_id inside the first dispatch re-indexes the TARGET's file, which
-    /// frees its ids — so a second stale file elsewhere in the result triggers a
-    /// re-dispatch whose `node_id` has since been reused, and the second pass
-    /// finds that file already fresh and answers about the wrong symbol.
-    ///
-    /// The fixture needs TWO files for exactly that reason: the branch's
-    /// single-file test cannot reach the re-dispatch at all, because the first
-    /// dispatch leaves the only result file fresh.
+    /// 2.3b: a deleted symbol is still answered, from the stored snapshot, by
+    /// the id that named it — the call does not re-index the file, so the id
+    /// cannot be inherited mid-answer by the symbol that now owns its row.
+    /// Both files the answer stands on are queued and disclosed.
     #[test]
-    fn test_find_references_by_id_survives_the_result_set_re_dispatch() {
+    fn test_result_refresh_answers_the_snapshot_when_the_symbol_is_deleted() {
         let project = TempDir::new().unwrap();
-        // `z_target.rs` sorts last, so it is indexed last and holds the highest
-        // rowids — the ones a re-index of that file frees and re-hands-out.
-        let target = project.path().join("z_target.rs");
-        let refsite = project.path().join("a_ref.rs");
-        std::fs::write(&target, "pub fn surf32_helper() {}\n").unwrap();
-        std::fs::write(&refsite, "pub fn surf32_caller() { surf32_helper(); }\n").unwrap();
+        std::fs::write(
+            project.path().join("z_target.rs"),
+            "fn gone_helper() {}\nfn gone_local() { gone_helper(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("a_ref.rs"),
+            "fn gone_caller() { gone_helper(); }\n",
+        )
+        .unwrap();
         let mut server = McpServer::new_test_with_project(project.path());
         server.ensure_indexed().unwrap();
-
-        let node_id = ast_node_call(
-            &server,
-            json!({ "symbol_name": "surf32_helper", "file_path": "z_target.rs" }),
-        )["node_id"]
-            .as_i64()
+        let gone_id = server
+            .db
+            .conn()
+            .query_row(
+                "SELECT id FROM nodes WHERE name = 'gone_helper'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
             .unwrap();
 
         close_other_freshness_paths(&mut server);
-        // BOTH files edited: the target's file is what the node_id arm refreshes,
-        // and the reference's file is what is still stale when the result-set
-        // refresh runs — which is what makes it re-dispatch.
-        std::fs::write(
-            &target,
-            "pub fn surf32_zeta_a() {}\npub fn surf32_zeta_b() { surf32_zeta_a(); }\n\
-             pub fn surf32_helper() {}\n",
-        )
-        .unwrap();
-        std::fs::write(
-            &refsite,
-            "// edited\npub fn surf32_caller() { surf32_helper(); }\n",
-        )
-        .unwrap();
+        // Delete the symbol from both files.
+        std::fs::write(project.path().join("z_target.rs"), "fn gone_local() {}\n").unwrap();
+        std::fs::write(project.path().join("a_ref.rs"), "fn gone_caller() {}\n").unwrap();
 
-        let out = find_refs_call(&server, json!({ "node_id": node_id }));
-        assert_eq!(
-            out["symbol"],
-            json!("surf32_helper"),
-            "the re-dispatch must not answer about whatever inherited the id: {out}"
+        let out = tool_json(
+            &server,
+            "find_references",
+            json!({"node_id": gone_id, "include_tests": false}),
         );
-        let names: Vec<&str> = out["references"]
+        assert_eq!(out["symbol"], "gone_helper", "{out}");
+        let names: Vec<serde_json::Value> = out["references"]
             .as_array()
-            .unwrap_or_else(|| panic!("no references array: {out}"))
-            .iter()
-            .map(|r| r["name"].as_str().unwrap_or(""))
-            .collect();
-        assert_eq!(names, vec!["surf32_caller"], "{out}");
+            .map(|refs| refs.iter().map(|r| r["name"].clone()).collect())
+            .unwrap_or_default();
         assert_eq!(
-            out["references"][0]["start_line"].as_i64(),
-            Some(2),
-            "and the answer must be the post-edit one — the whole point of the \
-             re-dispatch is fresh line numbers: {out}"
+            names,
+            vec![json!("gone_caller"), json!("gone_local")],
+            "{out}"
         );
-    }
-
-    /// Assert that every `backticked` identifier in `note_key`'s string is a
-    /// real key of `envelope`. A note is the one part of a response nothing
-    /// type-checks, and this repository has shipped three of them naming keys
-    /// that were not there.
-    fn assert_named_keys_exist(envelope: &serde_json::Value, note_key: &str) {
-        let note = envelope[note_key]
-            .as_str()
-            .unwrap_or_else(|| panic!("{note_key} missing: {envelope}"));
-        let named: Vec<&str> = note
-            .split('`')
-            .skip(1)
-            .step_by(2)
-            .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
-            .collect();
+        assert_eq!(
+            out["references"][0]["start_line"],
+            json!(1),
+            "the snapshot's line numbers: {out}"
+        );
+        assert_eq!(out["freshness"]["reindex_queued"], json!(2), "{out}");
         assert!(
-            !named.is_empty(),
-            "the note names no key at all — this check would be vacuous: {note}"
-        );
-        for key in named {
-            assert!(
-                envelope.get(key).is_some(),
-                "the note points at `{key}`, which is not a key of the response it \
-                 is attached to: {envelope}"
-            );
-        }
-    }
-
-    /// The `Ok(None)` arm of the wrapper's re-resolution: the symbol the caller's
-    /// node_id named is GONE from the re-indexed source. Re-dispatching would
-    /// answer about whatever inherited the id, which is the whole defect — so the
-    /// pre-refresh answer is kept and the id is declared dead.
-    ///
-    /// Delta review 2026-09-07 measured that this branch had no coverage: changed
-    /// to `Ok(None) => {}` the entire 1770-test suite still passed, while the
-    /// wrapper re-dispatched with a dead id.
-    #[test]
-    fn test_result_refresh_keeps_the_pre_refresh_answer_when_the_symbol_is_deleted() {
-        let project = TempDir::new().unwrap();
-        let target = project.path().join("z_target.rs");
-        let refsite = project.path().join("a_ref.rs");
-        // A reference in the DEFINITION's own file, so that file lands in the
-        // result set and therefore gets refreshed — the wrapper only re-resolves
-        // when it actually refreshed something, and only result files are ever
-        // refreshed. A fixture whose only reference lives elsewhere never
-        // re-indexes the definition's file and so never reaches this branch
-        // (measured while writing this test).
-        std::fs::write(
-            &target,
-            "pub fn gone_helper() {}\npub fn gone_local() { gone_helper(); }\n",
-        )
-        .unwrap();
-        std::fs::write(&refsite, "pub fn gone_caller() { gone_helper(); }\n").unwrap();
-        let mut server = McpServer::new_test_with_project(project.path());
-        server.ensure_indexed().unwrap();
-
-        let node_id = ast_node_call(
-            &server,
-            json!({ "symbol_name": "gone_helper", "file_path": "z_target.rs" }),
-        )["node_id"]
-            .as_i64()
-            .unwrap();
-
-        close_other_freshness_paths(&mut server);
-        // The symbol the id names is DELETED, and a second file is edited so the
-        // result-set refresh still fires and reaches the re-dispatch decision.
-        std::fs::write(&target, "pub fn gone_local() {}\n").unwrap();
-        std::fs::write(
-            &refsite,
-            "// edited\npub fn gone_caller() { gone_helper(); }\n",
-        )
-        .unwrap();
-
-        let out = find_refs_call(&server, json!({ "node_id": node_id }));
-        assert_ne!(
-            out["symbol"],
-            json!("gone_local"),
-            "the deleted symbol's id must not be answered as the symbol that \
-             inherited it: {out}"
-        );
-        assert_eq!(
-            out["symbol"],
-            json!("gone_helper"),
-            "the pre-refresh answer is kept — it is at least about the right \
-             symbol: {out}"
-        );
-        assert_eq!(
-            out["node_id_renumbered"],
-            json!(true),
-            "and the caller must be told the id is dead: {out}"
-        );
-        assert!(
-            out.get("node_id_now").is_none(),
-            "there is no live id to hand back for a deleted symbol: {out}"
-        );
-        // The kept answer is the PRE-refresh one, so its line numbers are the
-        // pre-edit ones. Asserting the symbol alone would not distinguish
-        // "kept the old answer" from "re-dispatched and got lucky" — under the
-        // `Ok(None) => {}` mutation the re-dispatch errors and falls back to
-        // this same value, so the disclosure is what turns red there and this
-        // is what pins the content.
-        assert_eq!(
-            out["references"][0]["start_line"].as_i64(),
-            Some(1),
-            "pre-edit line number — the answer predates the refresh: {out}"
-        );
-        assert!(
-            out["node_id_renumbered_note"]
-                .as_str()
-                .is_some_and(|n| n.contains("no longer in its file")),
-            "the note must name the DELETED case, not the renumbered one: {out}"
+            out.get("node_id_renumbered").is_none(),
+            "nothing was re-indexed in this call: {out}"
         );
     }
 
@@ -8996,22 +9029,23 @@ end
         );
     }
 
-    /// Audit 2026-08-22 P2-11. `get_call_graph` and `find_references` DO accept
-    /// a `file_path`, so they looked covered by `ensure_file_fresh_opt` — but
-    /// that argument is an optional disambiguator and the ordinary call passes a
-    /// bare symbol name, which hits the helper's `None` early return. What their
-    /// answer is made of is OTHER files' symbols, so what an edit invalidates is
-    /// the caller / reference SET, not the named file. Absent from
-    /// `RESULT_REFRESH_TOOLS`, a call added since the last index was simply
-    /// missing from the tree, with nothing saying so.
+    /// 2.3b: the result-set leg runs after the route for every tool that can
+    /// answer with line numbers, with or without a `file_path` argument — and
+    /// like the rest it queues instead of re-indexing. Each tool gets its own
+    /// edit, because the actor applies the previous tool's queue as soon as
+    /// that call is out of the way.
     #[test]
-    fn test_result_set_refresh_covers_call_graph_and_references() {
+    fn test_result_set_freshness_queues_for_call_graph_and_references() {
+        /// The callers of `validateToken` as `tool` reports them: the tool's
+        /// text, where the caller names and the disclosure both live.
         fn callers_of(server: &McpServer, tool: &str) -> String {
-            let req = tool_call_json(
-                tool,
-                json!({ "symbol_name": "validateToken", "direction": "callers" }),
-            );
-            let resp = server.handle_message(&req).unwrap().unwrap();
+            let resp = server
+                .handle_message(&tool_call_json(
+                    tool,
+                    json!({ "symbol_name": "validateToken", "direction": "callers" }),
+                ))
+                .unwrap()
+                .unwrap();
             let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
             parsed["result"]["content"][0]["text"]
                 .as_str()
@@ -9035,7 +9069,6 @@ end
         .unwrap();
         let mut server = McpServer::new_test_with_project(project.path());
         server.ensure_indexed().unwrap();
-
         for tool in ["get_call_graph", "find_references"] {
             assert!(
                 callers_of(&server, tool).contains("handleLogin"),
@@ -9044,21 +9077,40 @@ end
         }
 
         close_other_freshness_paths(&mut server);
-        // A caller added AFTER the index — the "Edit then ask" sequence.
-        let content = std::fs::read_to_string(&caller).unwrap();
-        std::fs::write(
-            &caller,
-            format!(
-                "{content}export function handleRefresh(t: string) {{ return validateToken(t); }}\n"
-            ),
-        )
-        .unwrap();
+        for (n, tool) in ["get_call_graph", "find_references"]
+            .into_iter()
+            .enumerate()
+        {
+            // A caller added AFTER the index — the "Edit then ask" sequence.
+            let content = std::fs::read_to_string(&caller).unwrap();
+            std::fs::write(
+                &caller,
+                format!("{content}export function handle{n}(t: string) {{ return validateToken(t); }}\n"),
+            )
+            .unwrap();
 
-        for tool in ["get_call_graph", "find_references"] {
             let payload = callers_of(&server, tool);
             assert!(
-                payload.contains("handleRefresh"),
-                "{tool} must refresh the files its own result names, then re-run: {payload}"
+                !payload.contains(&format!("handle{n}\"")),
+                "{tool} must answer from the index it has, not from the disk: {payload}"
+            );
+            assert!(
+                payload.contains("\"reindex_queued\":1"),
+                "{tool} must queue the file its own result names: {payload}"
+            );
+
+            assert!(
+                server.actor.wait_idle(std::time::Duration::from_secs(10)),
+                "{tool}: the queued file is applied without another call"
+            );
+            let payload = callers_of(&server, tool);
+            assert!(
+                payload.contains(&format!("handle{n}\"")),
+                "{tool} must read the refreshed index on the next call: {payload}"
+            );
+            assert!(
+                !payload.contains("freshness"),
+                "{tool}: a fresh answer is silent: {payload}"
             );
         }
     }

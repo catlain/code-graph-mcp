@@ -22,15 +22,17 @@ mod search;
 /// spelling the index stores, at TOOL ENTRY — before the value is used either
 /// as a freshness target or as an index lookup key.
 ///
-/// Why entry and not inside the freshness helper: `ensure_file_fresh_opt`
-/// normalizes internally, but its normalized value is local — it returns
-/// `Result<()>`, so every caller went on to hand the RAW argument to
-/// `get_nodes_by_file_path` / `get_call_graph_filtered` / `get_module_exports`.
-/// An MCP client on Windows that echoes back `src\Foo.cs` therefore refreshed
-/// the right file and then missed the index (which stores `src/Foo.cs`),
-/// reporting `File 'src\Foo.cs' not found in index` for an indexed file — the
-/// issue-#34 failure mode, half-fixed. Normalizing at entry also covers the
-/// `should_skip_indexing` branch, where the freshness helper never runs at all.
+/// Why entry and not inside the freshness helper: the helper that used to be
+/// here (`ensure_file_fresh_opt`) normalized internally, but its normalized
+/// value was local — it returned `Result<()>`, so every caller went on to hand
+/// the RAW argument to `get_nodes_by_file_path` / `get_call_graph_filtered` /
+/// `get_module_exports`. An MCP client on Windows that echoes back
+/// `src\Foo.cs` therefore refreshed the right file and then missed the index
+/// (which stores `src/Foo.cs`), reporting `File 'src\Foo.cs' not found in
+/// index` for an indexed file — the issue-#34 failure mode, half-fixed.
+/// 2.3b queues freshness on the ProjectActor instead, and `queue_input_freshness`
+/// re-uses this entry spelling for its classification — normalizing here keeps
+/// both the lookup key and the queue target on the index spelling.
 ///
 /// MCP paths are root-relative, and a relative path is never resolved against
 /// the process cwd — deliberately NOT `cli::normalize_user_path`, which does

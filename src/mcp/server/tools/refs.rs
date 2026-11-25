@@ -58,10 +58,9 @@ impl McpServer {
         let min_confidence: Option<&'static str> =
             crate::domain::parse_min_confidence(args["min_confidence"].as_str(), "min_confidence")?;
 
-        // (2.1) ensure_indexed moved to dispatch_tool; file freshness stays here.
-        if !should_skip_indexing(args)? {
-            self.ensure_file_fresh_opt(file_path)?;
-        }
+        // (2.1, 2.3b) Both freshness steps — ensure_indexed and the file check —
+        // run in dispatch_tool: the `file_path` argument is classified and queued
+        // before this handler, the files in the result after it.
 
         // The symbol CLI `refs` selects (`resolve::select_symbol`): an exact
         // qualified name, several of them (refused), or a name to look up. A
@@ -82,31 +81,20 @@ impl McpServer {
 
         // Resolve symbol to node_id(s)
         let (target_ids, symbol_name): (Vec<i64>, String) = if let Some(nid) = node_id {
-            // SURF-16 (audit 2026-09-07) is NOT fixed here, deliberately.
+            // SURF-16 (audit 2026-09-07): a node_id is only meaningful against
+            // the index state the CALLER saw — `nodes.id` is a rowid alias with
+            // no AUTOINCREMENT, so a re-index frees ids the re-insert hands
+            // back out.
             //
-            // A node_id is only meaningful against the index state the CALLER
-            // saw: `nodes.id` is a rowid alias with no AUTOINCREMENT, so a
-            // re-index frees ids the re-insert hands back out. `get_ast_node`
-            // handles that itself because nothing re-dispatches it — but this
-            // tool is in `RESULT_REFRESH_TOOLS`, and `refresh_result_set`
-            // re-runs it with the caller's ORIGINAL args after refreshing the
-            // result files. Re-resolving here made that strictly worse: the
-            // first pass re-indexed the target's own file (freeing the id),
-            // and the re-dispatch triggered by a *second* stale file then found
-            // that file already fresh and answered about whatever inherited the
-            // id (pre-ship review 2026-09-07). So the re-resolution lives in
-            // `refresh_result_set`, which is the layer that owns the re-dispatch
-            // and can capture the identity before any refresh runs — and which
-            // covers `find_similar_code`'s node_id arm at the same time.
-            //
-            // That covers strictly less than re-resolving here would, and the
-            // difference is deliberate: the wrapper only acts when it actually
-            // refreshed a RESULT file, so editing the definition's own file
-            // while nothing in it references the target refreshes nothing and
-            // discloses nothing. That is `main`'s behaviour, and the price of
-            // not re-indexing the file whose ids the re-dispatch is about to
-            // reuse. `get_ast_node` has no re-dispatch and so keeps the wider
-            // coverage (delta review 2026-09-07).
+            // A call no longer re-indexes anything (2.3b), so within one call
+            // there is nothing to re-resolve from: the id is read against the
+            // snapshot it was issued in, the files it cites are queued on the
+            // result-set leg, and the actor applies them once this call is out
+            // of the way. What is NOT covered, by the S3 decision, is the next
+            // call: an id from before an applied refresh may name a different
+            // symbol. That is disclosed, not resolved — the hint for
+            // symbol-addressed tools is 2.4; the renumbering layer this used to
+            // delegate to (`refresh_result_set`) went with the re-dispatch.
             //
             // Unjoined lookup on purpose: a node whose `files` row is missing
             // still answers here (see the batching note further down), and the

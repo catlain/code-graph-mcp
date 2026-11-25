@@ -285,8 +285,9 @@ pub fn run_full_index(
 /// True when `rel_path` is a safe project-relative path: no absolute root and no
 /// leading `..` that climbs above the project. [`ensure_file_indexed`] keys the
 /// files table by this relative path, so anything else is meaningless as a key
-/// *and* a path-traversal risk — the MCP `file_path` args reach the freshness
-/// path (`ensure_file_fresh_opt`) without going through `normalize_user_path`.
+/// *and* a path-traversal risk — the MCP `file_path` args reach the queue
+/// classification (`queue_input_freshness`) without going through
+/// `normalize_user_path`.
 pub(crate) fn is_safe_relative_path(rel_path: &str) -> bool {
     use std::path::Component;
     let mut depth: i32 = 0;

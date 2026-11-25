@@ -1729,13 +1729,12 @@ fn all_start_lines(v: &serde_json::Value, out: &mut Vec<i64>) {
     }
 }
 
-/// `module_overview` and `find_dead_code` call `ensure_file_fresh_opt(path)` — a
-/// FILE refresher — and both are normally called with a directory (or nothing).
-/// A directory is classified fresh, so the call is a no-op, `did_reindex` stays
-/// false, the 60s overview cache is never evicted, and the answer carries
-/// pre-edit line numbers with no `freshness` disclosure. Neither tool was in
-/// `RESULT_REFRESH_TOOLS`, the mechanism built for answers whose files are only
-/// known after the query runs (audit 2026-08-29 CON-02).
+/// `module_overview` and `find_dead_code` are covered by the result-set leg:
+/// the dispatch gate queues the files the ANSWER points at
+/// (daemon-query-actorization 2.3b). Both are normally called with a directory
+/// (or nothing), and a directory is classified fresh by the input leg, so
+/// without the result-set leg the answer would carry pre-edit line numbers
+/// with no `freshness` disclosure (audit 2026-08-29 CON-02).
 #[test]
 fn directory_scoped_tools_refresh_their_result_set() {
     // One project per tool: a shared server would let the first tool's edit land
@@ -1750,7 +1749,9 @@ fn directory_scoped_tools_refresh_their_result_set() {
 }
 
 /// `line` is where the symbol this tool reports sits before the edit; the edit
-/// prepends three lines.
+/// prepends three lines. 2.3b contract: the first call after the edit answers
+/// the stored snapshot and discloses the queued re-index; once the actor
+/// applies the queue, the same call answers the moved line.
 fn assert_directory_tool_refreshes(tool: &str, args: serde_json::Value, line: i64) {
     let project = TempDir::new().unwrap();
     fs::create_dir(project.path().join("src")).unwrap();
@@ -1797,16 +1798,42 @@ fn assert_directory_tool_refreshes(tool: &str, args: serde_json::Value, line: i6
     let mut lines = Vec::new();
     all_start_lines(&after, &mut lines);
     assert!(
-        lines.contains(&(line + 3)),
-        "{tool} answered pre-edit line numbers with no disclosure: {after}"
+        lines.contains(&line),
+        "{tool} must answer the stored snapshot first: {after}"
     );
+    assert_eq!(
+        after.get("freshness").and_then(|f| f.get("reindex_queued")),
+        Some(&serde_json::json!(1)),
+        "{tool} must disclose the queued re-index: {after}"
+    );
+    // The actor applies the queue asynchronously; poll the same call until the
+    // moved line lands (bounded — the refresh is a two-file re-index).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let v = ask(tool, args.clone());
+        let mut lines = Vec::new();
+        all_start_lines(&v, &mut lines);
+        if lines.contains(&(line + 3)) {
+            assert!(
+                v.get("freshness").is_none(),
+                "after the refresh the answer must carry no disclosure: {v}"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{tool} never answered line {} — refresh did not land in 30s",
+            line + 3
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// `HONORED_UNDECLARED_ARGS` documents `skip_indexing` as "read by every tool
 /// through `should_skip_indexing`" — and every tool does read it, in its own
-/// dispatch arm. FRS-2 (result-set freshness) arrived later and wrapped those
-/// arms from OUTSIDE, so a caller that said "do not index" still got a write
-/// handle, a resync and a re-dispatch. Declared-is-not-honored on a contract
+/// dispatch arm. The result-set leg (2.3b) sits in `dispatch_tool` AFTER that
+/// read, so a caller that said "do not index" must not get a queue either: no
+/// re-index, no `freshness` disclosure. Declared-is-not-honored on a contract
 /// that has both documentation and tests (audit 2026-08-29 CON-01).
 #[test]
 fn skip_indexing_suppresses_result_set_freshness() {
@@ -1833,6 +1860,12 @@ fn skip_indexing_suppresses_result_set_freshness() {
 
     let before = ask(serde_json::json!({"query": "hello"}));
     assert_eq!(first_line(&before), 1, "baseline: {before}");
+    // Consume the incremental backstop pass (it resets the debounce timer).
+    // Without this, the first no-skip call after the edit runs the backstop,
+    // re-indexes the file itself, and the queued-refresh assertions below
+    // measure the backstop instead of the queue.
+    let armed = ask(serde_json::json!({"query": "hello"}));
+    assert_eq!(first_line(&armed), 1, "armed baseline: {armed}");
 
     // Push the symbol down. On disk it is line 4; the index still says 1.
     fs::write(
@@ -1853,13 +1886,33 @@ fn skip_indexing_suppresses_result_set_freshness() {
     );
 
     // Positive control in the same test: without the flag the SAME edit is
-    // picked up, so the assertions above cannot pass by freshness being broken.
-    let refreshed = ask(serde_json::json!({"query": "hello"}));
+    // queued and then applied, so the assertions above cannot pass by the
+    // queue being broken.
+    let queued = ask(serde_json::json!({"query": "hello"}));
     assert_eq!(
-        first_line(&refreshed),
-        4,
-        "without skip_indexing the edit must be picked up: {refreshed}"
+        first_line(&queued),
+        1,
+        "2.3b: the first call answers the stored snapshot: {queued}"
     );
+    assert_eq!(
+        queued
+            .get("freshness")
+            .and_then(|f| f.get("reindex_queued")),
+        Some(&serde_json::json!(1)),
+        "without skip_indexing the edit must be queued: {queued}"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let v = ask(serde_json::json!({"query": "hello"}));
+        if first_line(&v) == 4 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the queued refresh did not land in 30s: {v}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[test]

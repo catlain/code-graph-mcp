@@ -15,7 +15,7 @@ use std::fs;
 /// Every `"snake_case"` literal inside `text`, in order, as a scan (not a token
 /// split) so surrounding `&[`, `|`, `=>`, `.into()` or a rustfmt reflow cannot hide
 /// an entry. Prose and format strings (uppercase, spaces, `{}`) are rejected.
-fn quoted_idents<'a>(text: &'a str) -> impl Iterator<Item = &'a str> {
+fn quoted_idents(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || loop {
         let open = rest.find('"')?;
@@ -76,7 +76,10 @@ fn const_list<'a>(src: &'a str, name: &str) -> BTreeSet<&'a str> {
 }
 
 fn gate_lists(src: &str) -> (BTreeSet<&str>, BTreeSet<&str>) {
-    (const_list(src, "GATED_TOOLS"), const_list(src, "ADMIN_TOOLS"))
+    (
+        const_list(src, "GATED_TOOLS"),
+        const_list(src, "ADMIN_TOOLS"),
+    )
 }
 
 #[test]

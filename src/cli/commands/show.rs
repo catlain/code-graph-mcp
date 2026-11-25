@@ -432,8 +432,9 @@ pub fn cmd_show(project_root: &Path, args: ShowArgs) -> Result<()> {
 
         let mut nodes = resolve_show_nodes(conn, symbol, file_filter)?;
 
-        // Lazy query-time freshness (parity with `cmd_grep`'s resync and the MCP
-        // tools' `ensure_file_fresh_opt`): `show` prints start_line/end_line +
+        // Lazy query-time freshness (parity with `cmd_grep`'s resync; the MCP
+        // side queues the same classification on the ProjectActor): `show` prints
+        // start_line/end_line +
         // code_content straight from the index, so a file edited after the last
         // index would report pre-edit line numbers — the "sed to a `show` line and
         // land off by the inserted-line count" bug. Hash-compare each file the

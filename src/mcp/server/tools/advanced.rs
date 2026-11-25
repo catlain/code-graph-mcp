@@ -179,7 +179,6 @@ impl McpServer {
         }
         Ok(out)
     }
-
 }
 
 impl QueryCtx {
@@ -223,12 +222,7 @@ impl QueryCtx {
         // Batch-fetch downstream calls for all handlers in one query
         let downstream_map = if include_middleware {
             let node_ids: Vec<i64> = rows.iter().map(|rm| rm.node_id).collect();
-            queries::get_edge_target_names_batch(
-                self.conn(),
-                &node_ids,
-                REL_CALLS,
-                min_conf_rank,
-            )?
+            queries::get_edge_target_names_batch(self.conn(), &node_ids, REL_CALLS, min_conf_rank)?
         } else {
             std::collections::HashMap::new()
         };
@@ -567,8 +561,7 @@ impl QueryCtx {
             // `find_references` / `get_ast_node` already use for "your filter
             // names nothing in the index"), because a `warning` key inside an
             // otherwise-clean report is exactly what gets skimmed past.
-            if let Some(prefix) =
-                crate::storage::queries::unindexed_path_prefix(self.conn(), path)
+            if let Some(prefix) = crate::storage::queries::unindexed_path_prefix(self.conn(), path)
             {
                 return Err(anyhow!(
                     "No indexed files under path '{}' — this is zero coverage, not a clean result. \

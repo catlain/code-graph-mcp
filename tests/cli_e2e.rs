@@ -2904,9 +2904,10 @@ fn test_cli_grep_stale_marker_when_sync_budget_exhausted() {
 }
 
 /// `show` reads start_line/end_line straight from the index. Without query-time
-/// freshness (parity with `grep`'s lazy resync + the MCP tools' ensure_file_fresh_opt),
-/// an edit made after the last index leaves `show` reporting the pre-edit line
-/// numbers — the "sed to a `show` line and land off by the inserted-line count" bug.
+/// freshness (parity with `grep`'s lazy resync; the MCP side queues the same check
+/// on the ProjectActor), an edit made after the last index leaves `show` reporting
+/// the pre-edit line numbers — the "sed to a `show` line and land off by the
+/// inserted-line count" bug.
 #[test]
 fn test_cli_show_resyncs_after_edit() {
     let project = setup_indexed_project();

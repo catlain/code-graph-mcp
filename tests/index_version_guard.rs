@@ -344,10 +344,10 @@ fn changed_since_baseline(root: &Path, inputs: &[&str]) -> Option<(String, Vec<S
     diff_args.extend(pathspec.iter().copied());
     let mut moved: Vec<String> = git(root, &diff_args)?
         .lines()
-    .map(str::trim)
-    .filter(|l| !l.is_empty())
-    .map(str::to_string)
-    .collect();
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
     let mut untracked = vec!["ls-files", "--others", "--exclude-standard", "--"];
     untracked.extend(inputs);
     moved.extend(
@@ -782,7 +782,10 @@ fn changed_since_baseline_names_edited_added_and_untracked_files() {
     let (base, moved, record_differs) =
         changed_since_baseline(root, &["src/indexer"]).expect("a git checkout answers");
     assert!(!base.is_empty(), "the baseline commit must be named");
-    assert!(!record_differs, "a freshly committed record is the committed one");
+    assert!(
+        !record_differs,
+        "a freshly committed record is the committed one"
+    );
     assert_eq!(
         moved,
         Vec::<String>::new(),
@@ -797,7 +800,11 @@ fn changed_since_baseline_names_edited_added_and_untracked_files() {
     std::fs::create_dir_all(root.join("src/indexer/pipeline")).unwrap();
     std::fs::write(root.join("src/indexer/pipeline/added.rs"), b"fn b() {}\n").unwrap();
     assert!(commit(), "could not commit the edit");
-    std::fs::write(root.join("src/indexer/pipeline/untracked.rs"), b"fn c() {}\n").unwrap();
+    std::fs::write(
+        root.join("src/indexer/pipeline/untracked.rs"),
+        b"fn c() {}\n",
+    )
+    .unwrap();
 
     let (_, moved, record_differs) =
         changed_since_baseline(root, &["src/indexer"]).expect("a git checkout answers");

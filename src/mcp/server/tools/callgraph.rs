@@ -224,9 +224,7 @@ impl QueryCtx {
         // merges the two (pre-tag review of D#435).
         let ambiguous = match file_path {
             None => self.disambiguate_symbol(function_name)?,
-            Some(fp) => {
-                crate::resolve::detect_same_file_ambiguity(self.conn(), function_name, fp)?
-            }
+            Some(fp) => crate::resolve::detect_same_file_ambiguity(self.conn(), function_name, fp)?,
         };
         if let Some(cands) = ambiguous {
             return Ok(ambiguity(&cands, function_name));

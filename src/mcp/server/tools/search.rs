@@ -1130,10 +1130,10 @@ fn fts_only_note() -> String {
 /// ONE envelope on every path: `{"results": [...], "search_mode", "vector_available",
 /// …}`, matching the compressed and empty branches of [`McpServer::tool_semantic_search`].
 /// The confident-hybrid path used to return a BARE ARRAY, which cost the tool both
-/// server-level disclosures — `note_ignored_arguments` and `refresh_result_set`
-/// attach through `as_object_mut()` and silently no-op on an array, so a misspelled
-/// argument and a stale-file warning both evaporated on the most common response of
-/// the most-called tool (audit 2026-08-16 P1-10).
+/// server-level disclosures — `note_ignored_arguments` and the dispatch-gate
+/// `freshness` disclosure attach through `as_object_mut()` and silently no-op on
+/// an array, so a misspelled argument and a stale-file warning both evaporated on
+/// the most common response of the most-called tool (audit 2026-08-16 P1-10).
 ///
 /// Arm-specific fields on top of the envelope:
 /// - vector unavailable → `search_mode: "fts_only"` + the degradation `note`.
