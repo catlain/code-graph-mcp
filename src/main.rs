@@ -839,8 +839,13 @@ fn run_serve(project_root_override: Option<std::path::PathBuf>) -> Result<()> {
         }
 
         // Isolate per-request panics: a single handler panic must not tear down the
-        // long-lived stdio session. catch_unwind converts it to a JSON-RPC internal
-        // error (request id unknown post-unwind) so the loop continues. No
+        // long-lived stdio session. This is the OUTER belt since 3.1
+        // (daemon-query-actorization): the dispatch layer's own firewall
+        // (panic_guard::answer_tool_call under handle_tools_call) already turns
+        // tool panics into a -32603 echoing the caller's id; this transport guard
+        // remains for everything that firewall does not sit under — JSON
+        // parsing, initialize/resources/prompts — answering with id:null
+        // (request id unknown post-unwind) so the loop continues. No
         // currently-reachable panic on the request path — defense-in-depth.
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             server.handle_message(&buf)

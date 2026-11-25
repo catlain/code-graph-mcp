@@ -175,6 +175,41 @@
     }
 
     #[test]
+    fn test_dispatch_layer_panic_becomes_internal_error() {
+        // 3.1 (daemon-query-actorization): a panic inside the dispatch layer
+        // must surface as a JSON-RPC -32603 carrying the caller's id — not as
+        // an isError tool result (that's the Err arm's contract), and not by
+        // tearing the session down (that's what only the transport belt in
+        // src/main.rs could answer, with id:null). `test_panic` is a
+        // #[cfg(test)]-only route arm listed in TEST_ONLY_TOOLS, so this
+        // exercises the real firewall through handle_message without
+        // relying on any reachable production panic path.
+        let server = McpServer::new_test();
+        let req = r#"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"test_panic","arguments":{}}}"#;
+        let resp = server.handle_message(req).unwrap().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["id"], 77, "firewall must echo the caller's id");
+        assert_eq!(parsed["error"]["code"], -32603);
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("test_panic"),
+            "message should name the panicking tool: {parsed}"
+        );
+        assert!(parsed.get("result").is_none() || parsed["result"].is_null());
+        // The firewall is per-request: the same session must keep serving
+        // ordinary calls afterwards (no poisoned state, no dead actor).
+        let follow = tool_call_json("get_index_status", json!({}));
+        let follow_resp = server.handle_message(&follow).unwrap().unwrap();
+        let follow_parsed: serde_json::Value = serde_json::from_str(&follow_resp).unwrap();
+        assert!(
+            follow_parsed["result"].is_object(),
+            "session must survive the caught panic: {follow_parsed}"
+        );
+    }
+
+    #[test]
     fn test_get_index_status_tool() {
         let server = McpServer::new_test();
         {

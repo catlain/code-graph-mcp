@@ -75,10 +75,14 @@ fn const_list<'a>(src: &'a str, name: &str) -> BTreeSet<&'a str> {
     quoted_idents(&src[list_from..list_from + close]).collect()
 }
 
-fn gate_lists(src: &str) -> (BTreeSet<&str>, BTreeSet<&str>) {
+fn gate_lists(src: &str) -> (BTreeSet<&str>, BTreeSet<&str>, BTreeSet<&str>) {
+    // First definition wins for TEST_ONLY_TOOLS: the #[cfg(test)] one carries
+    // the panic-injection name; its #[cfg(not(test))] twin is the empty
+    // release list.
     (
         const_list(src, "GATED_TOOLS"),
         const_list(src, "ADMIN_TOOLS"),
+        const_list(src, "TEST_ONLY_TOOLS"),
     )
 }
 
@@ -90,7 +94,7 @@ fn gate_lists_partition_the_dispatch_arms() {
         arms.len() >= 17,
         "parsed only {arms:?} from the route match — the parse, not the route, is what broke"
     );
-    let (gated, admin) = gate_lists(&src);
+    let (gated, admin, test_only) = gate_lists(&src);
     let overlap: Vec<&str> = gated.intersection(&admin).copied().collect();
     assert!(
         overlap.is_empty(),
@@ -98,6 +102,7 @@ fn gate_lists_partition_the_dispatch_arms() {
     );
     let mut covered = gated.clone();
     covered.extend(admin.iter().copied());
+    covered.extend(test_only.iter().copied());
     let unlisted: Vec<&str> = arms.difference(&covered).copied().collect();
     assert!(
         unlisted.is_empty(),
@@ -125,9 +130,10 @@ fn gate_lists_guard_detects_drift() {
         "negative control never applied — the GATED_TOOLS tail anchor drifted"
     );
     let arms = dispatch_route_arms(&broken);
-    let (gated, admin) = gate_lists(&broken);
+    let (gated, admin, test_only) = gate_lists(&broken);
     let mut covered = gated;
     covered.extend(admin);
+    covered.extend(test_only);
     let unlisted: Vec<&str> = arms.difference(&covered).copied().collect();
     assert!(
         unlisted.contains(&"find_dead_code"),

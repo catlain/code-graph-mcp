@@ -37,6 +37,7 @@ mod actor;
 mod backfill;
 mod freshness;
 mod idle;
+mod panic_guard;
 use actor::ActorHandle;
 use freshness::{
     collect_result_paths, input_candidates, FreshnessDisclosure, RESULT_REFRESH_TOOLS,
@@ -2216,47 +2217,15 @@ impl McpServer {
             );
         }
 
-        match self.handle_tool(tool_name, arguments) {
-            Ok(result) => {
-                let text = serde_json::to_string(&result)
-                    .unwrap_or_else(|e| format!("{{\"error\": \"serialization failed: {}\"}}", e));
-                JsonRpcResponse::success(
-                    id,
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": text
-                        }]
-                    }),
-                )
-            }
-            Err(e) => {
-                tracing::warn!("[tool-error] {}: {}", tool_name, e);
-                let err_str = e.to_string();
-                let mut text = format!("Error: {}", err_str);
-                // Secondary (read-only) instances never reindex, so a "not found"
-                // can mean the symbol exists on disk but the primary hasn't indexed
-                // it yet — otherwise indistinguishable from a typo. Disambiguate it.
-                if !self.is_primary() && err_str.contains("not found in") {
-                    text.push_str(
-                        " Note: this code-graph instance is in read-only secondary mode \
-                         (another instance holds the index lock) and does not reindex on \
-                         its own — if you recently edited files, the symbol may not be \
-                         indexed here yet; the primary instance will pick it up shortly.",
-                    );
-                }
-                JsonRpcResponse::success(
-                    id,
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": text
-                        }],
-                        "isError": true
-                    }),
-                )
-            }
-        }
+        // 3.1 (daemon-query-actorization): the dispatch-layer panic firewall
+        // and the whole tools/call reply shape (Ok content / Err isError with
+        // the read-only secondary hint / panic -32603 echoing the caller id)
+        // live in panic_guard::answer_tool_call. Kept out of this file so the
+        // module shrinks as the transport split proceeds; the C2 HTTP handler
+        // reuses that same call.
+        panic_guard::answer_tool_call(id, tool_name, self.is_primary(), || {
+            self.handle_tool(tool_name, arguments)
+        })
     }
 
     fn handle_resources_list(&self, id: Option<serde_json::Value>) -> JsonRpcResponse {
@@ -2705,6 +2674,17 @@ impl McpServer {
         "rebuild_index",
     ];
 
+    /// Test-only route arms (see the `#[cfg(test)]` arm at the bottom of the
+    /// dispatch route): names exist here solely so the fast-fail check lets a
+    /// panic-injection tool through under `cargo test`. The `#[cfg(not(test))`
+    /// twin is an empty list, so release and non-test debug builds have no
+    /// extra surface at all. Mirrored into the parity check by
+    /// tests/dispatch_gate_parity.rs like the two lists above.
+    #[cfg(test)]
+    const TEST_ONLY_TOOLS: &[&str] = &["test_panic"];
+    #[cfg(not(test))]
+    const TEST_ONLY_TOOLS: &[&str] = &[];
+
     fn dispatch_tool(&self, name: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
         // An unrecognized name never reaches the gate: it fails fast with the
         // very "Unknown tool" error it got before the gate existed — no
@@ -2713,7 +2693,7 @@ impl McpServer {
         // `test_stdio_unknown_tool`). The route `match` below is what makes a
         // name callable; the two lists above mirror it.
         let gated = Self::GATED_TOOLS.contains(&name);
-        if !gated && !Self::ADMIN_TOOLS.contains(&name) {
+        if !gated && !Self::ADMIN_TOOLS.contains(&name) && !Self::TEST_ONLY_TOOLS.contains(&name) {
             return Err(anyhow::anyhow!("Unknown tool: {}", name));
         }
         // CON-01: the gate and the handler must agree on what "skip indexing"
@@ -2791,6 +2771,13 @@ impl McpServer {
             "ast_search" => q.tool_ast_search(args),
             "find_references" => q.tool_find_references(args),
             "find_dead_code" => q.tool_find_dead_code(args),
+            // Panic-injection arm for the dispatch-layer firewall test
+            // (3.1): compiles only under `cargo test`, so release/non-test
+            // debug builds have no surface. Uppercase-only message on purpose
+            // — tests/dispatch_gate_parity.rs scans quoted idents in this
+            // match and must not pick up prose. Listed in TEST_ONLY_TOOLS.
+            #[cfg(test)]
+            "test_panic" => panic!("PANIC-INJECTION-FOR-CATCH-UNWIND-TEST"),
             _ => Err(anyhow!("Unknown tool: {}", name)),
         }?;
 
