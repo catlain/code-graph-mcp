@@ -3848,7 +3848,10 @@ pub(super) fn close_other_freshness_paths(server: &mut McpServer) {
         std::time::Instant::now();
 }
 
-fn ast_search_first_line(server: &McpServer, query: &str) -> (serde_json::Value, Option<i64>) {
+pub(super) fn ast_search_first_line(
+    server: &McpServer,
+    query: &str,
+) -> (serde_json::Value, Option<i64>) {
     let req = tool_call_json("ast_search", json!({ "query": query }));
     let resp = server.handle_message(&req).unwrap().unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();

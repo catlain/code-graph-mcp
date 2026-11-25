@@ -2758,4 +2758,6 @@ impl Drop for McpServer {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_backlog;
+#[cfg(test)]
 mod tests_hint;
