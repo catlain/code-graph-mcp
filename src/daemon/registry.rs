@@ -11,19 +11,31 @@
 //! in the map — exactly one McpServer per root (D16). Different roots create
 //! concurrently without contending on one another.
 
+use crate::embedding::model::EmbeddingModel;
 use crate::mcp::server::McpServer;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-// Default derives the same empty registries `new` builds (Mutex<HashMap> and
-// HashMap are both Default); clippy's new_without_default asks for it.
-#[derive(Default)]
 pub struct Registry {
     servers: Mutex<HashMap<PathBuf, Arc<Mutex<McpServer>>>>,
     /// Per-root creation locks, allocated on demand and kept (one tiny
     /// `Mutex<()>` per root ever served — bounded by the number of roots).
     creating: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    /// ONE shared embedding-model cell for every root (2.3 / D17): the
+    /// daemon loads the model once per PROCESS and hands every root's
+    /// `McpServer` the same `Arc`, instead of one private copy per root.
+    /// A load failure degrades to `None` (FTS5-only) instead of killing
+    /// the daemon — the same degraded mode a single-root server uses.
+    embedding_model: Arc<Mutex<Option<EmbeddingModel>>>,
+}
+
+impl Default for Registry {
+    /// Delegates to [`Registry::new`] so the shared-model semantics (load
+    /// once, degrade to `None`) stay in exactly one place.
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Registry {
@@ -31,6 +43,7 @@ impl Registry {
         Self {
             servers: Mutex::new(HashMap::new()),
             creating: Mutex::new(HashMap::new()),
+            embedding_model: Arc::new(Mutex::new(EmbeddingModel::load().unwrap_or(None))),
         }
     }
 
@@ -59,7 +72,10 @@ impl Registry {
         if let Some(server) = self.lock_servers().get(root) {
             return Ok(Arc::clone(server));
         }
-        let server = Arc::new(Mutex::new(McpServer::from_project_root(root)?));
+        let server = Arc::new(Mutex::new(McpServer::from_project_root_with_model(
+            root,
+            Arc::clone(&self.embedding_model),
+        )?));
         self.lock_servers()
             .insert(root.to_path_buf(), Arc::clone(&server));
         Ok(server)
@@ -86,5 +102,81 @@ impl Registry {
         self.creating
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod multiroot_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    /// Temp fixture dir, best-effort cleanup: the actor thread holds the DB
+    /// handle and may outlive the test on Windows, so removal is allowed to
+    /// fail (a leftover %TEMP% shell directory is harmless).
+    fn fixture_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cg-reg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create fixture dir");
+        dir
+    }
+
+    /// 2.1: concurrent first requests for the same root must create exactly
+    /// one McpServer — every thread gets the same Arc (per-root lock plus
+    /// double-check makes the second visitor a winner-reader, D16).
+    #[test]
+    fn concurrent_first_hits_create_exactly_one_server() {
+        let root = fixture_dir("single");
+        let registry = Arc::new(Registry::new());
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let registry = Arc::clone(&registry);
+                let root = root.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    registry.get_or_create(&root).expect("get_or_create")
+                })
+            })
+            .collect();
+        let servers: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("worker thread"))
+            .collect();
+        let first = &servers[0];
+        for (i, server) in servers.iter().enumerate().skip(1) {
+            assert!(
+                Arc::ptr_eq(first, server),
+                "thread {i} must see the same server Arc as thread 0"
+            );
+        }
+        drop(servers);
+        drop(registry);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 2.3 (embed-model only per task sheet): two roots built by one
+    /// registry must share ONE model Arc — no private copy per root.
+    /// No real model is loaded here; `Arc::ptr_eq` alone is the
+    /// "only one instance" evidence the task sheet asks for.
+    #[cfg(feature = "embed-model")]
+    #[test]
+    fn two_roots_share_one_embedding_model_arc() {
+        let root_a = fixture_dir("embed-a");
+        let root_b = fixture_dir("embed-b");
+        let registry = Registry::new();
+        let server_a = registry.get_or_create(&root_a).expect("root a");
+        let server_b = registry.get_or_create(&root_b).expect("root b");
+        let model_a = Arc::clone(server_a.lock().unwrap().embedding_model());
+        let model_b = Arc::clone(server_b.lock().unwrap().embedding_model());
+        assert!(
+            Arc::ptr_eq(&model_a, &model_b),
+            "both roots must see the same embedding-model Arc (D17)"
+        );
+        drop(server_b);
+        drop(server_a);
+        drop(registry);
+        let _ = std::fs::remove_dir_all(&root_a);
+        let _ = std::fs::remove_dir_all(&root_b);
     }
 }

@@ -587,6 +587,19 @@ impl McpServer {
 
     /// Create from project root path: auto-creates .code-graph/ directory and its git ignore rule
     pub fn from_project_root(project_root: &Path) -> Result<Self> {
+        let embedding_model = Arc::new(Mutex::new(EmbeddingModel::load()?));
+        Self::from_project_root_with_model(project_root, embedding_model)
+    }
+
+    /// Daemon multi-root entry (daemon-http-transport 2.3 / D17): the daemon
+    /// registry injects ONE shared model Arc, so every root's server sees the
+    /// same embedding-model instance instead of one private copy per root.
+    /// The actor already receives this same Arc below, so sharing needs no
+    /// changes inside the actor or the indexer.
+    pub fn from_project_root_with_model(
+        project_root: &Path,
+        embedding_model: Arc<Mutex<Option<EmbeddingModel>>>,
+    ) -> Result<Self> {
         let db_dir = project_root.join(CODE_GRAPH_DIR);
         // Same refusal the CLI index path makes: a symlinked `.code-graph`
         // relocates the whole data directory outside the project root and
@@ -604,7 +617,6 @@ impl McpServer {
         let index_lock = acquire_index_lock_at_startup(&db_dir);
         let is_primary = index_lock.is_some();
 
-        let embedding_model = Arc::new(Mutex::new(EmbeddingModel::load()?));
         let cache = Arc::new(CacheState::new());
         let stale = Arc::new(StaleSignal::new());
         // One flag for the server and its actor: the actor re-reads it per
@@ -647,6 +659,17 @@ impl McpServer {
             timing: TimingConfig::default(),
             result_refresh_budget: crate::indexer::resync::resync_budget(),
         })
+    }
+
+    /// Shared-model cell access, `pub(crate)` only for the daemon registry's
+    /// cross-root sharing test (2.3): two roots built by one registry must
+    /// expose the same `Arc` — the "only one model instance" evidence.
+    /// Gated on test+feature together: its only caller is the
+    /// embed-model-gated registry test, keeping every other build
+    /// dead-code-free under `-D warnings`.
+    #[cfg(all(test, feature = "embed-model"))]
+    pub(crate) fn embedding_model(&self) -> &Arc<Mutex<Option<EmbeddingModel>>> {
+        &self.embedding_model
     }
 
     /// Whether this instance currently holds the index lock (primary indexer).

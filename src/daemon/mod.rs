@@ -24,9 +24,12 @@
 //! not a CLI borrower.
 pub mod http;
 pub mod log;
+pub mod normalize;
 pub mod registry;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_concurrency;
 
 pub use log::DaemonLog;
 

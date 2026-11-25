@@ -10,6 +10,7 @@
 //! a panic becomes JSON-RPC `-32603` (`id: null`, the id is lost by the
 //! time the unwind reaches the transport) and the worker keeps serving.
 
+use super::normalize::normalize_root;
 use super::registry::Registry;
 use super::DaemonLog;
 use crate::mcp::protocol::{
@@ -17,7 +18,6 @@ use crate::mcp::protocol::{
 };
 use serde_json::{json, Value};
 use std::io::Read;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tiny_http::{Header, Method, Response};
 
@@ -33,9 +33,11 @@ pub fn worker_loop(server: Arc<tiny_http::Server>, registry: Arc<Registry>, log:
     loop {
         let request = match server.recv() {
             Ok(request) => request,
+            // recv errors only when the server socket is gone (shutdown);
+            // looping on it would spin the thread forever, so stop.
             Err(e) => {
-                tracing::error!("daemon: recv failed: {e}");
-                continue;
+                tracing::error!("daemon: recv failed, worker stopping: {e}");
+                break;
             }
         };
         handle_request(request, &registry, &log);
@@ -194,66 +196,6 @@ fn extract_request_id(body: &str) -> Value {
         .ok()
         .and_then(|v| v.get("id").cloned())
         .unwrap_or(Value::Null)
-}
-
-/// Resolve + normalize the `?root=` query parameter (D16).
-///
-/// Order matters: missing/empty parameter and nonexistent directory are
-/// rejected BEFORE canonicalization, so the error path touches no index
-/// state. Successful roots are canonicalized and the Windows `\\?\` verbatim
-/// prefix stripped (full normalization parity with the CLI is 1.4's scope).
-pub fn normalize_root(query: Option<&str>) -> Result<PathBuf, String> {
-    const MISSING: &str = "missing required query parameter `root`";
-    let raw = query
-        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("root=")))
-        .ok_or(MISSING)?;
-    let decoded = percent_decode(raw)?;
-    if decoded.trim().is_empty() {
-        return Err("`root` must not be empty".to_string());
-    }
-    let path = PathBuf::from(&decoded);
-    if !path.is_dir() {
-        return Err(format!("`root` is not an existing directory: {decoded}"));
-    }
-    let canonical = std::fs::canonicalize(&path)
-        .map_err(|e| format!("cannot canonicalize `root` {decoded}: {e}"))?;
-    let text = canonical.to_string_lossy();
-    Ok(PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text)))
-}
-
-/// Percent-decode one query value: `%XX` hex escapes and `+` as space
-/// (application/x-www-form-urlencoded). Strict — a truncated or invalid
-/// escape is an error, not silently-mangled bytes.
-pub fn percent_decode(raw: &str) -> Result<String, String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                let hex = bytes
-                    .get(i + 1..i + 3)
-                    .ok_or("truncated % escape in `root`")?;
-                let hi = (hex[0] as char)
-                    .to_digit(16)
-                    .ok_or("invalid % escape in `root`")?;
-                let lo = (hex[1] as char)
-                    .to_digit(16)
-                    .ok_or("invalid % escape in `root`")?;
-                out.push((hi * 16 + lo) as u8);
-                i += 3;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).map_err(|_| "decoded `root` is not valid UTF-8".to_string())
 }
 
 /// JSON-RPC error envelope, `id` carried through verbatim. `code` is i32 to

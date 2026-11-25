@@ -7,7 +7,7 @@
 //! (`127.0.0.1:0`), logs from temp paths, roots from temp fixtures.
 
 use super::bind_server;
-use super::http::{normalize_root, percent_decode};
+use super::normalize::{normalize_root, percent_decode};
 use std::fs;
 
 #[test]
