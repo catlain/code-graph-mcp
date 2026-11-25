@@ -673,6 +673,107 @@ Add the compiled binary to your MCP settings:
 }
 ```
 
+## HTTP daemon deployment (fork build, Windows)
+
+Instead of one stdio process per session, a fork build can run as a single
+HTTP daemon behind a Windows Scheduled Task (logon trigger + repeat-every-N
+minutes watchdog with `MultipleInstances = IgnoreNew` and no execution time
+limit — the default 72 h limit would kill a resident process; the repeat is
+what pulls the daemon back up after a crash). Sessions then talk to it via a
+`url` entry instead of spawning their own binary. The registration script is
+`scripts/windows/register-daemon-task.ps1`.
+
+### Deploy as a named copy, not an in-place replacement
+
+Deploy the fork binary as `~/.cache/code-graph/bin/code-graph-mcp-fork.exe`
+and point the scheduled task at that path. Do **not** overwrite the upstream
+`~/.cache/code-graph/bin/code-graph-mcp.exe` in place. The npm wrapper
+(`@sdsrs/code-graph`, `bin/cli.js` → `claude-plugin/scripts/find-binary.js`)
+locates that file through a discovery chain whose behavior makes an in-place
+replacement temporary:
+
+- **Version gate** — the auto-update-cache candidate is accepted only when its
+  `--version` output is `>=` the npm package's version
+  (`createVersionGate` in `find-binary.js`); an older binary is demoted to a
+  stale fallback. The moment the upstream package ships a newer release, the
+  fork build loses the gate.
+- **Auto-update self-heal** — `auto-update.js`'s `promoteVerifiedBinary` then
+  re-downloads the upstream binary and promotes it over the fixed name
+  `bin/code-graph-mcp.exe`, silently reverting your replacement.
+- **Name-based discovery** — `isNativeBinary()` only accepts candidates whose
+  basename is exactly `code-graph-mcp.exe`, so a renamed copy never enters the
+  discovery chain: it cannot be rejected as stale, and auto-update (which only
+  writes the fixed name) cannot overwrite it.
+
+The upstream binary stays untouched, so the global stdio entry
+(`command: "code-graph-mcp"`) keeps resolving through the wrapper exactly as
+before — sessions in projects that have not migrated to the `url` entry fall
+back to stdio with the upstream build. (If you must run the fork in place
+instead: keep the equal-or-newer version gate in mind and keep the replaced
+file as `code-graph-mcp.exe.bak` for rollback — but expect auto-update to
+overwrite it on the next upstream release.)
+
+### Deployment steps
+
+1. **Build the release binary** (the embed-model feature matches what shipped
+   binaries carry):
+
+   ```bash
+   cargo build --release --features embed-model
+   ```
+
+2. **Stop all pi sessions.** Every stdio serve instance holds the old binary
+   (and, on Windows, file locks); stopping the sessions lets all serve
+   processes exit.
+
+3. **Deploy the fork binary** — copy `target/release/code-graph-mcp.exe` to
+   `~/.cache/code-graph/bin/code-graph-mcp-fork.exe`. The upstream
+   `code-graph-mcp.exe` is not touched, so no `.bak` is needed.
+
+4. **Register and start the watchdog task**:
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows/register-daemon-task.ps1 -StartNow
+   ```
+
+   Defaults: task name `code-graph-daemon`, port 7717, repeat every 5 minutes.
+   Re-running the script is idempotent (`-Force` overwrite);
+   `-Unregister` removes the task. Verify the daemon is listening:
+   `curl -m 10 http://127.0.0.1:7717/health` should return HTTP 200.
+
+5. **Migrate each project** by adding a `url` entry to the project's
+   `.pi/mcp.json` (project entries override the same-named global entry):
+
+   ```json
+   {
+     "mcpServers": {
+       "code-graph": {
+         "url": "http://127.0.0.1:7717/mcp?root=<the project's absolute path, URL-encoded>",
+         "exposure": "direct"
+       }
+     }
+   }
+   ```
+
+   Example: a project at `D:\Project\foo` encodes `root` as
+   `D%3A%5CProject%5Cfoo`. The global stdio entry stays in place, so projects
+   without a `url` entry keep using stdio.
+
+6. **Restart the sessions** and check `/mcp`: migrated projects should show
+   the `url` transport.
+
+> The project must already be trusted by pi, and every project gets one full
+> re-index on the daemon's first request after the switch (the index version
+> guard rebuilds when the on-disk index predates the running binary — expect
+> several minutes on large projects).
+
+### Rollback
+
+Remove the project's `url` entry from `.pi/mcp.json` and restart the session —
+it falls back to the global stdio entry immediately. To retire the daemon
+itself: `scripts/windows/register-daemon-task.ps1 -Unregister` (optionally
+restore the upstream binary from `.bak` if you used the in-place variant).
+
 ## Development
 
 ```bash
