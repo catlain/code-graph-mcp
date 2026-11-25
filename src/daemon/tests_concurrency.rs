@@ -17,6 +17,7 @@ use serde_json::Value;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,11 +31,26 @@ struct TestDaemon {
     addr: String,
     registry: Arc<Registry>,
     log_dir: PathBuf,
+    shutdown: Arc<AtomicBool>,
+    workers: Vec<std::thread::JoinHandle<()>>,
 }
 
-/// Temp fixture dir, best-effort cleanup: worker threads outlive the test
-/// (blocked in `recv()` until the test server closes) and keep the registry
-/// alive, so a leftover %TEMP% shell directory is tolerated.
+impl TestDaemon {
+    /// Orderly teardown: raise the flag, join every worker (in-flight
+    /// requests finish first), drop the server — the port is released by
+    /// the time this returns. Replaces the old leak-and-forget cleanup that
+    /// relied on process exit to reap threads and sockets.
+    fn stop(self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        for worker in self.workers {
+            let _ = worker.join();
+        }
+        // self.server drops here: last Arc reference frees the listener.
+    }
+}
+
+/// Temp fixture dir, best-effort cleanup: callers stop() the daemon before
+/// removing it, so nothing outlives the test.
 fn fixture_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("cg-conc-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -47,26 +63,32 @@ fn fixture_dir(tag: &str) -> PathBuf {
 fn spawn_daemon(tag: &str) -> TestDaemon {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr").to_string();
-    let server =
-        tiny_http::Server::from_listener(listener, None).expect("tiny_http server");
+    let server = tiny_http::Server::from_listener(listener, None).expect("tiny_http server");
     let log_dir = std::env::temp_dir().join(format!("cg-conc-log-{tag}-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&log_dir);
     let log = DaemonLog::at(log_dir.join("daemon.log"));
     let registry = Arc::new(Registry::new());
     let server = Arc::new(server);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::with_capacity(WORKER_THREADS);
     for i in 0..WORKER_THREADS {
         let server = Arc::clone(&server);
         let registry = Arc::clone(&registry);
         let log = log.clone();
-        std::thread::Builder::new()
-            .name(format!("test-daemon-worker-{i}"))
-            .spawn(move || super::http::worker_loop(server, registry, log))
-            .expect("spawn test worker");
+        let shutdown = Arc::clone(&shutdown);
+        workers.push(
+            std::thread::Builder::new()
+                .name(format!("test-daemon-worker-{i}"))
+                .spawn(move || super::http::worker_loop(server, registry, log, shutdown))
+                .expect("spawn test worker"),
+        );
     }
     TestDaemon {
         addr,
         registry,
         log_dir,
+        shutdown,
+        workers,
     }
 }
 
@@ -193,8 +215,10 @@ fn same_root_requests_wait_for_the_lock_and_keep_their_own_ids() {
     );
 
     drop(holder);
+    let log_dir = daemon.log_dir.clone();
+    daemon.stop();
     let _ = std::fs::remove_dir_all(&root);
-    let _ = std::fs::remove_dir_all(&daemon.log_dir);
+    let _ = std::fs::remove_dir_all(&log_dir);
 }
 
 /// While root A's lock is held, a request for root B must be answered
@@ -231,9 +255,11 @@ fn other_root_answers_within_1s_while_slow_root_holds_its_lock() {
     );
 
     drop(holder_a);
+    let log_dir = daemon.log_dir.clone();
+    daemon.stop();
     let _ = std::fs::remove_dir_all(&root_a);
     let _ = std::fs::remove_dir_all(&root_b);
-    let _ = std::fs::remove_dir_all(&daemon.log_dir);
+    let _ = std::fs::remove_dir_all(&log_dir);
 }
 
 /// `GET /health` must answer 200 (with status ok) while a root's lock is
@@ -258,6 +284,8 @@ fn health_answers_within_1s_while_slow_root_holds_its_lock() {
     drop(guard);
 
     drop(holder_a);
+    let log_dir = daemon.log_dir.clone();
+    daemon.stop();
     let _ = std::fs::remove_dir_all(&root_a);
-    let _ = std::fs::remove_dir_all(&daemon.log_dir);
+    let _ = std::fs::remove_dir_all(&log_dir);
 }

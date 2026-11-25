@@ -13,10 +13,10 @@
 //! * Request bodies run under the same transport-level `catch_unwind` the
 //!   stdio loop in `main.rs` uses: a handler panic becomes a JSON-RPC
 //!   `-32603` (id lost post-unwind, so `null`), the process keeps serving.
-//! * Exactly three events are appended to `%LOCALAPPDATA%\code-graph\daemon.log`
+//! * Exactly four events are appended to `%LOCALAPPDATA%\code-graph\daemon.log`
 //!   (never rotated, one timestamped line each): successful start, bind
-//!   failure, panic-defense trigger. The path is injectable so tests write to
-//!   a temp dir instead of the real log.
+//!   failure, panic-defense trigger, accept-thread death (shutdown). The
+//!   path is injectable so tests write to a temp dir instead of the real log.
 //!
 //! Dependency direction (tests/hardening.rs `FORBIDDEN_EDGES`): this module
 //! may borrow `mcp::server` / `mcp::protocol` / `utils`, never `cli` — the
@@ -30,11 +30,14 @@ pub mod registry;
 mod tests;
 #[cfg(test)]
 mod tests_concurrency;
+#[cfg(test)]
+mod tests_shutdown;
 
 pub use log::DaemonLog;
 
 use anyhow::Result;
 use clap::Parser;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Default listen port (D6). Explicit `--port` overrides it; a busy port is
@@ -80,22 +83,37 @@ pub fn run(args: DaemonArgs) -> Result<()> {
     eprintln!("[code-graph] daemon listening on {addr}");
 
     let registry = Arc::new(registry::Registry::new());
+    // Shared shutdown flag: raised ONLY by the accept-thread-death path in
+    // `on_recv_error` (http.rs). Workers poll it between requests, so an
+    // in-flight request always finishes before its worker exits.
+    let shutdown = Arc::new(AtomicBool::new(false));
     let workers: Vec<std::thread::JoinHandle<()>> = (0..WORKER_THREADS)
         .map(|i| {
             let server = Arc::clone(&server);
             let registry = Arc::clone(&registry);
             let log = log.clone();
+            let shutdown = Arc::clone(&shutdown);
             std::thread::Builder::new()
                 .name(format!("daemon-worker-{i}"))
-                .spawn(move || http::worker_loop(server, registry, log))
+                .spawn(move || http::worker_loop(server, registry, log, shutdown))
                 .map_err(|e| anyhow::anyhow!("daemon: failed to spawn worker {i}: {e}"))
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // The daemon serves until the process is killed; recv() never returns
-    // EOF for a listening socket, so this join set only ends on shutdown.
+    // Drain every worker. Each exits only after finishing any in-flight
+    // request (flag checked between requests), so the joins below are also
+    // the in-flight drain.
     for worker in workers {
         let _ = worker.join();
+    }
+    // Accept-thread death is the only reason the flag is raised: the process
+    // can never accept again, so exit NONZERO and let the task scheduler's
+    // next repetition pull us back up.
+    if shutdown.load(Ordering::SeqCst) {
+        let message =
+            "daemon: accept thread exited; exiting nonzero so the task scheduler can restart us";
+        log.write(message);
+        anyhow::bail!("{message}");
     }
     Ok(())
 }

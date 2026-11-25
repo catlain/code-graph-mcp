@@ -1,8 +1,8 @@
 //! daemon.log writer (1.1).
 //!
-//! Exactly three events land here: successful start (with listen address),
-//! bind failure, panic-defense trigger — one timestamped line each,
-//! append-only, never rotated.
+//! Exactly four events land here: successful start (with listen address),
+//! bind failure, panic-defense trigger, accept-thread death (daemon
+//! shutdown) — one timestamped line each, append-only, never rotated.
 //!
 //! The path is injectable: production uses
 //! `%LOCALAPPDATA%\code-graph\daemon.log` ([`DaemonLog::default_path`]),

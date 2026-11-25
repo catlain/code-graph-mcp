@@ -13,34 +13,82 @@
 use super::normalize::normalize_root;
 use super::registry::Registry;
 use super::DaemonLog;
+use super::WORKER_THREADS;
 use crate::mcp::protocol::{
     JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
 };
 use serde_json::{json, Value};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tiny_http::{Header, Method, Response};
+
+/// How long an idle worker parks in `recv_timeout` before re-checking the
+/// shutdown flag. Short enough that a shutdown is noticed within a second,
+/// long enough that an idle pool costs nothing.
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Request-body cap, mirroring the stdio transport's message cap. A larger
 /// body is rejected before any parsing (`JSONRPC_INVALID_REQUEST`), so a
 /// single request cannot balloon the worker's memory.
 const MAX_BODY_BYTES: usize = crate::utils::stdio::MAX_MESSAGE_SIZE;
 
-/// One worker's receive loop. tiny_http supports concurrent `recv()` from
+/// One worker's receive loop. tiny_http supports concurrent receives from
 /// several threads; each request is fully handled (response written) before
 /// the next one is pulled.
-pub fn worker_loop(server: Arc<tiny_http::Server>, registry: Arc<Registry>, log: DaemonLog) {
+///
+/// Shutdown has two shapes: (a) the shared flag is raised — the worker sees
+/// it at its next poll (`Ok(None)`) and exits; an in-flight request finishes
+/// first, because the flag is only checked between requests; (b) the accept
+/// thread died — tiny_http delivers its exit as an `Err`, the first worker
+/// to get it raises the flag and unblocks every peer (see
+/// [`on_recv_error`]), so the whole pool drains and the process can be
+/// restarted by the task scheduler.
+pub fn worker_loop(
+    server: Arc<tiny_http::Server>,
+    registry: Arc<Registry>,
+    log: DaemonLog,
+    shutdown: Arc<AtomicBool>,
+) {
     loop {
-        let request = match server.recv() {
-            Ok(request) => request,
-            // recv errors only when the server socket is gone (shutdown);
-            // looping on it would spin the thread forever, so stop.
+        match server.recv_timeout(POLL_INTERVAL) {
+            Ok(Some(request)) => handle_request(request, &registry, &log),
+            // Poll timeout (or an unblock waked us): re-check the flag.
+            Ok(None) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
             Err(e) => {
-                tracing::error!("daemon: recv failed, worker stopping: {e}");
+                // The ONLY Err source: the accept thread died and pushed
+                // its exit error (it never comes back). unblock-vs-timeout
+                // is folded into `Ok(None)` by recv_timeout, so no error
+                // message string matching here.
+                on_recv_error(&log, &shutdown, &e, &mut || server.unblock());
                 break;
             }
-        };
-        handle_request(request, &registry, &log);
+        }
+    }
+}
+
+/// Accept-thread death handling, factored out of the loop for testability.
+/// Appends the shutdown event to daemon.log (new event class, carries the
+/// original error), raises the shared flag, and calls `unblock` once per
+/// worker plus one spare — each call wakes exactly one parked receiver, and
+/// the spare covers a worker that is between polls when the error lands.
+pub(super) fn on_recv_error(
+    log: &DaemonLog,
+    shutdown: &AtomicBool,
+    error: &std::io::Error,
+    unblock: &mut dyn FnMut(),
+) {
+    log.write(&format!(
+        "accept thread exited, daemon shutting down: {error}"
+    ));
+    shutdown.store(true, Ordering::SeqCst);
+    for _ in 0..WORKER_THREADS + 1 {
+        unblock();
     }
 }
 
