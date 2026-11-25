@@ -303,6 +303,98 @@ fn recorded_field<'a>(rec: &'a BTreeMap<String, String>, key: &str) -> &'a str {
     })
 }
 
+/// Best-effort: which of the fingerprinted inputs differ from the commit that
+/// last recorded the baseline. The digest only says "something in this set
+/// moved"; the YES/NO question is answered by reading a diff, so the failure
+/// names the diff. Against the WORKING TREE, not HEAD: the usual case is an
+/// uncommitted edit, and a baseline regenerated in the same commit as its edit
+/// would otherwise be diffed against itself. New, still-untracked files are
+/// folded in — they move the digest through set membership, which `git diff`
+/// alone never lists. Not a git checkout, or no git: `None`.
+///
+/// Learned the hard way: a fork commit touched `src/indexer/merkle.rs` without
+/// re-recording, the guard was red on every clean checkout of the fork for a
+/// month, and the reader who finally met it — told only that one of ~35 files
+/// had moved — guessed a line-ending cause and regenerated. The guard asks for
+/// a judgement; it has to hand over the evidence that judgement needs.
+fn changed_since_baseline(root: &Path, inputs: &[&str]) -> Option<(String, Vec<String>, bool)> {
+    fn git(root: &Path, args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+    let mut args = vec!["log", "-1", "--format=%h", "--"];
+    args.push(RECORD_REL);
+    let base = git(root, &args)?.trim().to_string();
+    if base.is_empty() {
+        return None; // the record was never committed — there is no baseline to diff against
+    }
+    // The record is diffed alongside the inputs: a working tree whose record is
+    // not the committed one (a merge took the wrong side, a bisect) would else
+    // read as "no source moved" and point at the pins.
+    let mut pathspec: Vec<&str> = inputs.to_vec();
+    pathspec.push(RECORD_REL);
+    let mut diff_args: Vec<&str> = vec!["diff", "--name-only", base.as_str(), "--"];
+    diff_args.extend(pathspec.iter().copied());
+    let mut moved: Vec<String> = git(root, &diff_args)?
+        .lines()
+    .map(str::trim)
+    .filter(|l| !l.is_empty())
+    .map(str::to_string)
+    .collect();
+    let mut untracked = vec!["ls-files", "--others", "--exclude-standard", "--"];
+    untracked.extend(inputs);
+    moved.extend(
+        git(root, &untracked)?
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string),
+    );
+    let record_differs = moved.iter().any(|p| p == RECORD_REL);
+    moved.retain(|p| p != RECORD_REL);
+    moved.sort();
+    moved.dedup();
+    Some((base, moved, record_differs))
+}
+
+/// One line for the failure message: the files to read, or — when none of the
+/// fingerprinted sources differ — the only other input the digest has.
+fn describe_moved(root: &Path) -> String {
+    const INPUTS: [&str; 5] = [
+        "src/parser",
+        "src/indexer/pipeline",
+        "src/utils/config.rs",
+        "src/utils/gitignore.rs",
+        "src/indexer/merkle.rs",
+    ];
+    match changed_since_baseline(root, &INPUTS) {
+        None => format!(
+            "(not a git checkout or git is unavailable: diff the sources above by hand \
+             against the commit that last changed {RECORD_REL})"
+        ),
+        Some((_, _, true)) => format!(
+            "{RECORD_REL} itself is not the committed one — the baseline in the working tree is \
+             stale or taken from the wrong side of a merge; check that before reading any diff"
+        ),
+        Some((base, moved, false)) if moved.is_empty() => format!(
+            "none of those sources differ from {base}, the commit that last recorded this \
+             baseline — the digest moved through the tree-sitter* / ignore / globset pins \
+             in Cargo.lock"
+        ),
+        Some((base, moved, false)) => format!(
+            "to read: {} — these differ from {base}, the commit that last recorded this baseline",
+            moved.join(", ")
+        ),
+    }
+}
+
 #[test]
 fn extraction_and_schema_sources_match_recorded_fingerprints() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -343,6 +435,7 @@ fn extraction_and_schema_sources_match_recorded_fingerprints() {
 
     if obs.extraction_fp != rec_extraction_fp {
         let version_moved = obs.index_version.to_string() != rec_index_version;
+        let moved = describe_moved(&root);
         failures.push(format!(
             // Name the WHOLE set. It listed only the first two globs while
             // `extraction_sources()` has also folded in the three file-selection
@@ -354,6 +447,7 @@ fn extraction_and_schema_sources_match_recorded_fingerprints() {
              and the tree-sitter* / ignore / globset versions pinned in Cargo.lock)\n\
              \x20 recorded {rec_extraction_fp} at INDEX_VERSION {rec_index_version}\n\
              \x20 current  {} at INDEX_VERSION {}\n\
+             \x20 {}\n\
              \x20 {}\n\
              \x20 Decide first: does this change what gets EXTRACTED — any node, edge, \
              qualifier, confidence, or metadata value that would differ for source the user \
@@ -367,6 +461,7 @@ fn extraction_and_schema_sources_match_recorded_fingerprints() {
              \x20   {REGEN_CMD}",
             obs.extraction_fp,
             obs.index_version,
+            moved,
             if version_moved {
                 "INDEX_VERSION already moved since the baseline — likely the deliberate case; \
                  this is just asking you to re-record."
@@ -637,4 +732,97 @@ fn exclusion_covers_only_cfg_test_modules() {
             );
         }
     }
+}
+
+/// The "what moved" line is what turns the guard's question into a readable
+/// diff, so it is held to the standard of the digest itself: it must name an
+/// edited file, a file added after the baseline was committed, and a new
+/// untracked file (set membership — invisible to `git diff`), and it must stay
+/// empty on a clean tree. An empty answer sends the reader after the Cargo.lock
+/// pins instead, which is exactly the wrong direction when a source moved.
+#[test]
+fn changed_since_baseline_names_edited_added_and_untracked_files() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("git on PATH")
+    };
+    let init = git(&["init", "-q"]);
+    assert!(
+        init.status.success(),
+        "this test needs a working git: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let commit = || {
+        git(&["add", "-A"]).status.success()
+            && git(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "x",
+            ])
+            .status
+            .success()
+    };
+
+    std::fs::create_dir_all(root.join("tests/data")).unwrap();
+    std::fs::write(root.join(RECORD_REL), "extraction_fingerprint = x\n").unwrap();
+    std::fs::create_dir_all(root.join("src/indexer")).unwrap();
+    std::fs::write(root.join("src/indexer/merkle.rs"), b"fn a() {}\n").unwrap();
+    assert!(commit(), "could not commit the baseline fixture");
+
+    let (base, moved, record_differs) =
+        changed_since_baseline(root, &["src/indexer"]).expect("a git checkout answers");
+    assert!(!base.is_empty(), "the baseline commit must be named");
+    assert!(!record_differs, "a freshly committed record is the committed one");
+    assert_eq!(
+        moved,
+        Vec::<String>::new(),
+        "a clean tree has nothing to name: {moved:?}"
+    );
+
+    std::fs::write(
+        root.join("src/indexer/merkle.rs"),
+        b"fn a() { /* edited */ }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src/indexer/pipeline")).unwrap();
+    std::fs::write(root.join("src/indexer/pipeline/added.rs"), b"fn b() {}\n").unwrap();
+    assert!(commit(), "could not commit the edit");
+    std::fs::write(root.join("src/indexer/pipeline/untracked.rs"), b"fn c() {}\n").unwrap();
+
+    let (_, moved, record_differs) =
+        changed_since_baseline(root, &["src/indexer"]).expect("a git checkout answers");
+    assert!(!record_differs, "the record was not touched in this step");
+    assert_eq!(
+        moved,
+        vec![
+            "src/indexer/merkle.rs".to_string(),
+            "src/indexer/pipeline/added.rs".to_string(),
+            "src/indexer/pipeline/untracked.rs".to_string(),
+        ]
+    );
+
+    // A working-tree record that is not the committed one is flagged on its
+    // own — and never mixed into the list of sources to read.
+    std::fs::write(root.join(RECORD_REL), "extraction_fingerprint = y\n").unwrap();
+    let (_, moved, record_differs) =
+        changed_since_baseline(root, &["src/indexer"]).expect("a git checkout answers");
+    assert!(
+        record_differs,
+        "a record that differs from its committed form must be flagged, or the empty source \
+         diff points the reader at the Cargo.lock pins"
+    );
+    assert!(
+        !moved.iter().any(|p| p == RECORD_REL),
+        "the record is not an extraction source: {moved:?}"
+    );
 }
