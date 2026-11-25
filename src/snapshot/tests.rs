@@ -535,6 +535,27 @@ fn inspect_bounds_the_decompressed_payload() {
     );
 }
 
+/// Side files beside `own_name` in `dir` that a reader can actually open.
+///
+/// A bare `read_dir` is not enough on a machine with an antivirus that takes
+/// over deletions. Measured here with a Security-audit trail (SACL on the
+/// directory + `auditpol`): when SQLite removes `snapshot.db-shm`, Kaspersky's
+/// `avp.exe` answers the deletion by renaming the file to
+/// `SNAPSHOT.DB-SHM.tmp` and deleting it itself 5–15 ms later, holding it in
+/// the meantime with a share mode that refuses readers and deleters
+/// (`ERROR_SHARING_VIOLATION`). For that window the name is listed but cannot
+/// be opened. It is not a side file this crate left behind, and a residue
+/// assertion must not fail on it. Whatever CAN be opened here is real residue.
+fn readable_side_files(dir: &std::path::Path, own_name: &str) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_name().to_string_lossy() != own_name)
+        .filter(|e| std::fs::File::open(e.path()).is_ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
 /// A raw `.db` that `inspect` accepts, in a chosen journal mode.
 /// `Database::open` leaves a file in WAL; `delete` is what `snapshot create`'s
 /// `VACUUM INTO` actually emits. The header assertion is not decoration — a
@@ -559,11 +580,7 @@ fn raw_snapshot_fixture(path: &std::path::Path, journal_mode: &str, write_versio
         "fixture asked for journal_mode={journal_mode} but the header says otherwise"
     );
     let own_name = path.file_name().unwrap().to_string_lossy().into_owned();
-    let stray: Vec<_> = std::fs::read_dir(path.parent().unwrap())
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| *n != own_name)
-        .collect();
+    let stray = readable_side_files(path.parent().unwrap(), &own_name);
     assert!(
         stray.is_empty(),
         "fixture left side files behind, so a residue assertion on it would be vacuous: {stray:?}"
@@ -596,11 +613,7 @@ fn inspect_leaves_no_side_files_beside_the_file_it_reads() {
             before, after,
             "{mode}: inspect modified the file it was only pointed at"
         );
-        let residue: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n != "snapshot.db")
-            .collect();
+        let residue = readable_side_files(dir.path(), "snapshot.db");
         assert!(
             residue.is_empty(),
             "{mode}: inspect left files beside the snapshot: {residue:?}"
