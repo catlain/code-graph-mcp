@@ -706,11 +706,18 @@ replacement temporary:
   writes the fixed name) cannot overwrite it.
 
 The upstream binary stays untouched, but the global stdio entry must be
-repointed at the fork binary (see step 5 in the deployment steps): the
-upstream build and the fork carry different index schemas, so an unmigrated
-session still resolving through the wrapper would trigger a full re-index on
-the same project root the daemon is serving — the two would alternate full
-rebuilds (~14 minutes each on a large project). With `command` pointing at
+repointed at the fork binary (see step 5 in the deployment steps) so that
+the whole machine runs one build. The hazard this guards against is an
+`INDEX_VERSION` divergence: the index version guard wipes and rebuilds an
+index whose recorded version differs from the running binary's constant
+(`src/storage/db.rs`), so two builds with different constants opening the
+same project root would alternate full rebuilds (~14 minutes each on a large
+project). At the 2026-11-26 cutover the upstream v0.179.2 release and the
+fork both carried `INDEX_VERSION` 124: the fork opened all three
+upstream-built indexes without a rebuild, and the upstream binary's
+`health-check` reported `index_version_stale: false` on an index the daemon
+had been serving. Repointing is what keeps that true after the next upstream
+release bumps the constant. With `command` pointing at
 `code-graph-mcp-fork.exe`, sessions in projects that have not migrated to
 the `url` entry fall back to stdio with the fork build. (If you must run the
 fork in place instead: keep the equal-or-newer version gate in mind and keep
@@ -789,10 +796,13 @@ auto-update to overwrite it on the next upstream release.)
 7. **Restart the sessions** and check `/mcp`: migrated projects should show
    the `url` transport.
 
-> The project must already be trusted by pi, and every project gets one full
-> re-index on the daemon's first request after the switch (the index version
-> guard rebuilds when the on-disk index predates the running binary — expect
-> several minutes on large projects).
+> The project must already be trusted by pi. A full re-index on the daemon's
+> first request happens only when the index version guard finds the on-disk
+> index's recorded `INDEX_VERSION` different from the running binary's
+> constant (several minutes on large projects when it does). When the fork
+> and the previously deployed build share the constant, the daemon opens the
+> existing index as is — at the 2026-11-26 cutover none of the three migrated
+> projects rebuilt.
 
 ### Rollback
 
