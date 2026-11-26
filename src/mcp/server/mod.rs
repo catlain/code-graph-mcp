@@ -2612,6 +2612,20 @@ impl McpServer {
         if gated && !skip {
             self.ensure_indexed()?;
         }
+        // D1 (ADR-047 followup): management tools are not queries — route
+        // them ahead of the query gate. `enter_query` registers "this
+        // dispatch is reading the state it classified", but rebuild IS the
+        // write and holds its reply channel until completion: registering it
+        // in the in-flight counter makes the actor's wait_for_queries wait
+        // for the caller itself — the self-wait paradox, drainable only by
+        // burning the full QUERY_DRAIN_LIMIT (10s). The ADMIN arms in the
+        // main route below stay as the dispatch_gate_parity anchor; runtime
+        // flow reaches them only through route_admin_tool ahead of the gate.
+        if let Some(value) = self.route_admin_tool(name, args)? {
+            let mut value = value;
+            self.attach_stale_trio(&mut value);
+            return Ok(value);
+        }
         // `Type::method` → the index's `Type.method`, once, for every tool that
         // takes a symbol, unless the index stores the `::` spelling; and a
         // dotted name nothing is called → the `::` spelling a C++ nested type
@@ -2620,13 +2634,19 @@ impl McpServer {
         // (The freshness gate above already ran, so a spelling not stored yet
         // was indexed before we resolve — the conditional ensure_indexed this
         // paragraph used to carry is redundant now.)
+        // One QueryCtx for the whole dispatch: the pure-read routes, the
+        // canonical-spelling probe and the freshness classifier (A3) all
+        // read through it, so `QueryCtx` has exactly one consumer shape
+        // (dispatch), not one per handler.
+        let q = self.query_ctx()?;
+
         let mut canonical: Option<serde_json::Value> = None;
         for key in ["symbol_name", "function_name"] {
             if let Some(typed) = args.get(key).and_then(|v| v.as_str()) {
                 let s = crate::resolve::trim_symbol_arg(typed);
                 let mut spelled = s.to_string();
                 if s.contains("::") || s.contains('.') {
-                    spelled = crate::resolve::canonical_symbol_spelling(self.db.conn(), s);
+                    spelled = crate::resolve::canonical_symbol_spelling(q.conn(), s);
                 }
                 if spelled != typed {
                     canonical.get_or_insert_with(|| args.clone())[key] = json!(spelled);
@@ -2640,12 +2660,6 @@ impl McpServer {
         // writes (D1 — the query never waits, the write does).
         let _dispatch = self.actor.enter_query();
 
-        // One QueryCtx for the whole dispatch: the pure-read routes below and
-        // the stale-signal read in the node-id hint both go through it, so
-        // `QueryCtx::stale` has exactly one consumer shape (dispatch), not one
-        // per handler.
-        let q = self.query_ctx()?;
-
         // Freshness is detected here, once, for every tool that has a stake in
         // it — in the handlers it was three copies of the same call, each with
         // its own idea of the path.
@@ -2655,6 +2669,7 @@ impl McpServer {
         if !skip {
             let candidates = input_candidates(self, name, args);
             disclosure.merge(self.queue_input_freshness(
+                &q,
                 &candidates,
                 &mut handled,
                 &mut stale_inputs,
@@ -2692,45 +2707,12 @@ impl McpServer {
         if !skip && RESULT_REFRESH_TOOLS.contains(&name) {
             let mut paths = Vec::new();
             collect_result_paths(&value, &mut paths);
-            disclosure.merge(self.queue_result_freshness(&paths, &mut handled));
+            disclosure.merge(self.queue_result_freshness(&q, &paths, &mut handled));
         }
         let mut value = disclosure.attach(value);
-
-        // (4.2) The stale three-piece: top-level keys that always appear, so
-        // "absent" can never be read as "fresh" — missing ≠ fresh,
-        // unimplemented ≠ verified. `_index_stale` derives from the single
-        // signal source, the actor's event counter (no independent second
-        // source, per research/stale-field-spec.md); `_resolved_root` makes
-        // wrong-route fallbacks visible (a trust-withheld root override
-        // silently reverts the project root); the hint explains what a stale
-        // read means and appears only when stale (R4/S6: optional). The
-        // underscore prefix keeps BTreeMap sorting ahead of the 20KB read
-        // cut. CLI `--json` stays equivalent: the parity judge ignores
-        // `_index_*` / `_resolved_root`.
-        if let Some(obj) = value.as_object_mut() {
-            let stale = self.stale.is_stale();
-            obj.insert("_index_stale".to_string(), serde_json::Value::Bool(stale));
-            let resolved = self
-                .project_root
-                .as_deref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
-            obj.insert(
-                "_resolved_root".to_string(),
-                serde_json::Value::String(resolved),
-            );
-            if stale {
-                obj.insert(
-                    "_index_stale_hint".to_string(),
-                    serde_json::Value::String(
-                        "the index is behind the disk: a queued refresh is still \
-                         applying in the background; this answer comes from an older \
-                         snapshot — call again to read the refreshed index"
-                            .to_string(),
-                    ),
-                );
-            }
-        }
+        // (4.2) The stale three-piece: see `attach_stale_trio` — the same
+        // footer the pre-gate admin route carries (D1).
+        self.attach_stale_trio(&mut value);
 
         // (2.4) node-id cross-generation hint. The symbol-addressing tools
         // answer by ids minted by an earlier snapshot: when this call queued a
@@ -2755,6 +2737,69 @@ impl McpServer {
             }
         }
         Ok(value)
+    }
+
+    /// The stale three-piece footer (the main route and the pre-gate admin
+    /// route both end with it). Top-level keys that always appear, so
+    /// "absent" can never be read as "fresh" — missing ≠ fresh,
+    /// unimplemented ≠ verified. `_index_stale` derives from the single
+    /// signal source, the actor's event counter (no independent second
+    /// source, per research/stale-field-spec.md); `_resolved_root` makes
+    /// wrong-route fallbacks visible (a trust-withheld root override
+    /// silently reverts the project root); the hint explains what a stale
+    /// read means and appears only when stale (R4/S6: optional). The
+    /// underscore prefix keeps BTreeMap sorting ahead of the 20KB read
+    /// cut. CLI `--json` stays equivalent: the parity judge ignores
+    /// `_index_*` / `_resolved_root`.
+    fn attach_stale_trio(&self, value: &mut serde_json::Value) {
+        if let Some(obj) = value.as_object_mut() {
+            let stale = self.stale.is_stale();
+            obj.insert("_index_stale".to_string(), serde_json::Value::Bool(stale));
+            let resolved = self
+                .project_root
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            obj.insert(
+                "_resolved_root".to_string(),
+                serde_json::Value::String(resolved),
+            );
+            if stale {
+                obj.insert(
+                    "_index_stale_hint".to_string(),
+                    serde_json::Value::String(
+                        "the index is behind the disk: a queued refresh is still \
+                         applying in the background; this answer comes from an older \
+                         snapshot — call again to read the refreshed index"
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+    }
+
+    /// The ADMIN_TOOLS route, executed ahead of the query gate (D1 — see the
+    /// call site in `dispatch_tool`). Management tools are not queries: they
+    /// never register in the in-flight counter, never build a QueryCtx, and
+    /// never run freshness classification. Returns `None` for every name
+    /// outside ADMIN_TOOLS. The ADMIN arms in the main route stay in sync
+    /// with this list (the dispatch_gate_parity guard reads them there).
+    fn route_admin_tool(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>> {
+        if !Self::ADMIN_TOOLS.contains(&name) {
+            return Ok(None);
+        }
+        let value = match name {
+            "start_watch" => self.tool_start_watch(),
+            "stop_watch" => self.tool_stop_watch(),
+            "get_index_status" => self.tool_get_index_status(),
+            "rebuild_index" => self.tool_rebuild_index(args),
+            _ => Err(anyhow::anyhow!("Unknown tool: {}", name)),
+        }?;
+        Ok(Some(value))
     }
 }
 

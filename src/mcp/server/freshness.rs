@@ -30,7 +30,7 @@ use crate::indexer::pipeline::RefreshScope;
 use crate::indexer::resync::{plan_stale_files, ResyncPlan};
 
 use super::actor::ActorCommand;
-use super::query_ctx::INPUT_REFRESH_TOOLS;
+use super::query_ctx::{QueryCtx, INPUT_REFRESH_TOOLS};
 use super::tools::normalize_path_arg;
 use super::McpServer;
 pub(super) use disclosure::FreshnessDisclosure;
@@ -158,9 +158,11 @@ impl McpServer {
     /// whatever is stale is queued, or reported as kept. Files the plan finds
     /// stale land in `stale_inputs` — the snippet tools answer from the stored
     /// snapshot for those, never by slicing pre-edit offsets out of post-edit
-    /// bytes (CON-10).
+    /// bytes (CON-10). Classification reads through the dispatch's `QueryCtx`
+    /// (A3): the same `query_only` connection the answer itself rides.
     pub(super) fn queue_input_freshness(
         &self,
+        q: &QueryCtx,
         candidates: &[String],
         handled: &mut HashSet<String>,
         stale_inputs: &mut HashSet<String>,
@@ -178,14 +180,22 @@ impl McpServer {
         }
         // IncludeNew: a file the caller names that is not indexed yet is
         // queued for the next call instead of waiting for the periodic scan.
-        let plan = plan_stale_files(&self.db, root, &named, usize::MAX, RefreshScope::IncludeNew);
+        let plan = plan_stale_files(
+            q.read_db(),
+            root,
+            &named,
+            usize::MAX,
+            RefreshScope::IncludeNew,
+        );
         stale_inputs.extend(plan.stale_paths().map(str::to_string));
         self.queue_plan(plan, handled)
     }
 
     /// The result-set leg: the result's files, to the scan cap and the budget.
+    /// Classification reads through the dispatch's `QueryCtx` (A3).
     pub(super) fn queue_result_freshness(
         &self,
+        q: &QueryCtx,
         paths: &[String],
         handled: &mut HashSet<String>,
     ) -> FreshnessDisclosure {
@@ -205,7 +215,7 @@ impl McpServer {
             return disclosure;
         }
         let plan = plan_stale_files(
-            &self.db,
+            q.read_db(),
             root,
             &paths,
             self.result_refresh_budget,

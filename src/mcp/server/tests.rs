@@ -6682,3 +6682,40 @@ fn test_resolved_root_reports_the_untrusted_fallback_root() {
         "the answer exposes the fallback root verbatim: {payload}"
     );
 }
+
+/// D1 (ADR-047 followup): the dispatch-level self-wait is gone.
+/// `dispatch_tool` routes ADMIN_TOOLS ahead of the query gate, so a
+/// dispatch-level `rebuild_index` no longer registers its own call in the
+/// in-flight counter — the actor's wait_for_queries used to wait for the
+/// caller itself and could only proceed after burning the full
+/// QUERY_DRAIN_LIMIT (10s). The old shape made every dispatch-level rebuild
+/// take >= 10s; the fixed shape starts (and on a tiny fixture finishes) well
+/// under that. The guard stays loose (half the old drain floor) so a slow
+/// box cannot flake the pass side; the regression side is exactly the 10s
+/// drain. The actor-level semantics (rebuild still yields to genuinely
+/// in-flight queries) stay pinned in actor/rebuild_tests.rs.
+#[test]
+fn dispatch_rebuild_index_does_not_wait_for_itself() {
+    let project = TempDir::new().unwrap();
+    std::fs::write(project.path().join("a.rs"), "pub fn surf_rebuild() {}\n").unwrap();
+    let server = McpServer::new_test_with_project(project.path());
+    server.ensure_indexed().unwrap();
+
+    let started = std::time::Instant::now();
+    let out = server
+        .dispatch_tool("rebuild_index", &json!({ "confirm": true }))
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        out["status"].as_str(),
+        Some("rebuilt"),
+        "rebuild must complete on its own turn: {out}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "rebuild took {elapsed:?} — the dispatch-level self-wait (QUERY_DRAIN_LIMIT \
+         burn, >= 10s) is back: ADMIN_TOOLS must route ahead of the query gate (D1)"
+    );
+}
+

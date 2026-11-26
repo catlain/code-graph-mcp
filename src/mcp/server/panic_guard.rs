@@ -31,7 +31,7 @@ use std::panic::AssertUnwindSafe;
 /// Extract the human-readable message from a caught panic payload — same
 /// downcast chain the transport-level guard in src/main.rs uses, so the two
 /// firewalls report panics in one shape.
-fn panic_message(payload: &(dyn Any + Send)) -> String {
+pub(super) fn panic_message(payload: &(dyn Any + Send)) -> String {
     payload
         .downcast_ref::<&str>()
         .map(|s| (*s).to_string())

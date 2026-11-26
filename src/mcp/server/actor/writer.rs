@@ -5,15 +5,19 @@
 //!
 //! See `actor.rs` for the design (D1, queue policy, coalescing).
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use crate::embedding::model::EmbeddingModel;
+#[cfg(test)]
+use crate::indexer::pipeline::IndexResult;
 use crate::indexer::resync::apply_resync_plan;
 use crate::storage::db::Database;
 
+use super::super::panic_guard::panic_message;
 use super::super::{lock_or_recover, CacheState, StaleSignal, CODE_GRAPH_DIR};
 use super::gate::{coalesce, wait_for_queries};
 use super::rebuild::rebuild_on_actor;
@@ -56,39 +60,117 @@ pub(super) fn actor_loop(deps: ActorDeps) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
             ActorCommand::ApplyFileRefreshes { drop_rows, reindex } => {
-                apply_one(
-                    &mut write_db,
-                    &root,
-                    &embedding_model,
-                    &cache,
-                    &is_primary,
-                    &stale,
-                    &last_batch_finished_ms,
-                    &queries_in_flight,
-                    drop_rows,
-                    reindex,
-                );
+                // D2 (ADR-047 followup): the firewall. A panic must not kill
+                // the writer thread — a dead actor leaves the channel
+                // Disconnected and every later enqueue fails silently until
+                // the process restarts. Catch, disclose, keep serving. Same
+                // downcast chain as the dispatch firewall (panic_guard.rs).
+                let n = drop_rows.len() + reindex.len();
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    apply_one(
+                        &mut write_db,
+                        &root,
+                        &embedding_model,
+                        &cache,
+                        &is_primary,
+                        &stale,
+                        &last_batch_finished_ms,
+                        &queries_in_flight,
+                        drop_rows,
+                        reindex,
+                    );
+                }));
+                if let Err(panic) = outcome {
+                    tracing::error!(
+                        "[actor-panic] apply_file_refreshes: {}",
+                        panic_message(panic.as_ref())
+                    );
+                    // The batch never applied: clear the pending count the
+                    // enqueue advanced and keep the snapshot disclosed stale
+                    // until the next successful write.
+                    stale.applied(n);
+                    stale.mark_unqueued();
+                }
             }
             ActorCommand::RebuildIndex {
                 project_root,
                 reply,
             } => {
                 // Synchronous by contract (a management tool asked for a
-                // rebuild), so the outcome — including a demotion or an
-                // error — always crosses `reply`; a dropped reply would
-                // leave the tool waiting on its recv timeout.
-                let outcome = rebuild_on_actor(
-                    &mut write_db,
-                    &root,
-                    &project_root,
-                    &cache,
-                    &stale,
-                    &queries_in_flight,
-                    is_primary.load(Ordering::Acquire),
-                );
-                let _ = reply.send(outcome.map_err(|e| format!("{e:#}")));
+                // rebuild), so the outcome — including a demotion, a panic
+                // or an error — always crosses `reply`; a dropped reply
+                // would leave the tool waiting on its recv timeout.
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    rebuild_on_actor(
+                        &mut write_db,
+                        &root,
+                        &project_root,
+                        &cache,
+                        &stale,
+                        &queries_in_flight,
+                        is_primary.load(Ordering::Acquire),
+                    )
+                }));
+                let outcome = match outcome {
+                    Ok(inner) => inner.map_err(|e| format!("{e:#}")),
+                    Err(panic) => {
+                        let msg = panic_message(panic.as_ref());
+                        tracing::error!("[actor-panic] rebuild_index: {msg}");
+                        // The uncommitted transaction rolled back on unwind
+                        // (rusqlite), but the snapshot is unverified —
+                        // disclose it stale until the next successful write;
+                        // the next query classifies those files Reindex
+                        // again.
+                        stale.mark_unqueued();
+                        Err(format!(
+                            "the index actor panicked while rebuilding: {msg}"
+                        ))
+                    }
+                };
+                let _ = reply.send(outcome);
                 // Same batch-boundary marker as a refresh batch (D8): a
                 // rebuild that hangs stops advancing it.
+                last_batch_finished_ms.store(unix_ms(), Ordering::Release);
+            }
+            #[cfg(test)]
+            ActorCommand::PanicProbe {
+                mid_transaction,
+                reply,
+            } => {
+                // D2 firewall probe (test-only): panics the way the two real
+                // write paths can — bare, or inside an open write transaction
+                // (the exact prefix of `rebuild_on_actor` up to the missing
+                // commit). The firewall must catch both, reply Err, arm the
+                // stale disclosure and keep the loop serving.
+                let outcome = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<IndexResult> {
+                    if mid_transaction {
+                        // The exact prefix of `rebuild_on_actor` (D2): lazy-
+                        // open the write connection (3.4), open the write
+                        // transaction, delete every file row, and panic
+                        // before the commit. `get_or_insert_with` keeps the
+                        // closure capture a plain borrow of `write_db`.
+                        let db = write_db.get_or_insert_with(|| {
+                            Database::open_with_vec(&root.join(CODE_GRAPH_DIR).join("index.db"))
+                                .expect("PanicProbe opens the test index")
+                        });
+                        let probe_tx = db.conn().unchecked_transaction()?;
+                        probe_tx.execute("DELETE FROM files", [])?;
+                        panic!("PanicProbe: deliberate panic with the write transaction open");
+                    }
+                    panic!("PanicProbe: deliberate panic in the actor loop");
+                }));
+                let outcome = match outcome {
+                    Ok(inner) => inner.map_err(|e| format!("{e:#}")),
+                    Err(panic) => {
+                        let msg = panic_message(panic.as_ref());
+                        tracing::error!("[actor-panic] panic_probe: {msg}");
+                        stale.mark_unqueued();
+                        Err(format!(
+                            "the index actor panicked while handling a command: {msg}"
+                        ))
+                    }
+                };
+                let _ = reply.send(outcome);
                 last_batch_finished_ms.store(unix_ms(), Ordering::Release);
             }
         }

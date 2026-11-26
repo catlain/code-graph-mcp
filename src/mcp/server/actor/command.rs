@@ -32,6 +32,16 @@ pub(in crate::mcp::server) enum ActorCommand {
         project_root: PathBuf,
         reply: SyncSender<Result<IndexResult, String>>,
     },
+    /// Test-only firewall probe (D2, ADR-047 followup): the actor panics the
+    /// way its real write paths can — bare, or with a write transaction open
+    /// (`mid_transaction`: the exact prefix of `rebuild_on_actor` up to the
+    /// missing commit). Compiled only for tests; the reply carries the
+    /// firewall's Err so a test can await the catch deterministically.
+    #[cfg(test)]
+    PanicProbe {
+        mid_transaction: bool,
+        reply: SyncSender<Result<IndexResult, String>>,
+    },
 }
 
 /// Commands the queue holds before `enqueue` starts answering "not queued".

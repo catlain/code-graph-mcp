@@ -72,6 +72,14 @@ impl QueryCtx {
     pub(crate) fn conn(&self) -> &Connection {
         self.db.conn()
     }
+
+    /// The read-only index handle for the freshness classifier
+    /// (`plan_stale_files`, A3): classification is pure reading, so it rides
+    /// the same `query_only` connection the answer itself rides (D3), not
+    /// the server's write-role main connection.
+    pub(crate) fn read_db(&self) -> &Database {
+        &self.db
+    }
 }
 
 impl QueryCtx {

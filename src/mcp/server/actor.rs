@@ -194,3 +194,5 @@ mod gate_tests;
 mod rebuild_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod writer_tests;
