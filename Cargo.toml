@@ -101,6 +101,16 @@ cc = "1"
 # blake3 hashes. blake3 is already a runtime dep (same crate, host-compiled here).
 blake3 = "1"
 
+[profile.dev]
+# Debug/test builds keep line tables only: panic backtraces still show
+# file:line, but variable-level debug info is dropped. Rationale (measured
+# 2026-11-26, Windows MSVC): with full debuginfo the per-test-executable
+# .pdb files alone reached ~24 GB and target/debug ~50 GB after a few days of
+# rebuilds, because cargo never prunes superseded artifacts. Need a debugger
+# with variables? Override for that one run: CARGO_PROFILE_DEV_DEBUG=2 cargo build
+# (`cargo test` inherits this profile through `profile.test`).
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 2
 lto = true
