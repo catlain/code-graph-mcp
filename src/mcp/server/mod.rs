@@ -504,7 +504,8 @@ pub struct McpServer {
     /// Last indexing stats (skipped files, truncations) for observability.
     pub(super) last_index_stats: Mutex<IndexStats>,
     /// Aggregated session metrics, flushed to .code-graph/usage.jsonl at shutdown.
-    pub(super) metrics: Mutex<super::metrics::SessionMetrics>,
+    /// `Arc` so query-side [`QueryCtx`] handles can share it (read-only record).
+    pub(super) metrics: std::sync::Arc<Mutex<super::metrics::SessionMetrics>>,
     /// True if this instance holds the index lock (primary indexer).
     /// Secondary instances skip indexing/watching and read the DB in read-only mode.
     ///
@@ -653,7 +654,7 @@ impl McpServer {
             stale,
             actor,
             last_index_stats: Mutex::new(IndexStats::default()),
-            metrics: Mutex::new(super::metrics::SessionMetrics::new()),
+            metrics: Arc::new(Mutex::new(super::metrics::SessionMetrics::new())),
             is_primary: is_primary_flag,
             _index_lock: Arc::new(Mutex::new(index_lock)),
             timing: TimingConfig::default(),
@@ -768,7 +769,7 @@ impl McpServer {
             stale,
             actor,
             last_index_stats: Mutex::new(IndexStats::default()),
-            metrics: Mutex::new(super::metrics::SessionMetrics::new()),
+            metrics: Arc::new(Mutex::new(super::metrics::SessionMetrics::new())),
             is_primary: Arc::new(AtomicBool::new(true)),
             _index_lock: Arc::new(Mutex::new(None)),
             timing: TimingConfig::for_tests(),
@@ -809,7 +810,7 @@ impl McpServer {
             stale,
             actor,
             last_index_stats: Mutex::new(IndexStats::default()),
-            metrics: Mutex::new(super::metrics::SessionMetrics::new()),
+            metrics: Arc::new(Mutex::new(super::metrics::SessionMetrics::new())),
             is_primary: Arc::new(AtomicBool::new(true)),
             _index_lock: Arc::new(Mutex::new(None)),
             timing: TimingConfig::for_tests(),
@@ -871,6 +872,8 @@ impl McpServer {
                 // a progress file orphaned by a killed primary. Stale-only removal:
                 // a LIVE primary's file has a fresh mtime and is left untouched.
                 remove_stale_indexing_status(&project_root);
+                // INDEXER-ONLY (startup write-path prep): secondary-instance
+                // status probe on the indexer connection, before write tasks.
                 let has_data = queries::get_index_status(self.db.conn(), false)
                     .map(|s| s.files_count > 0)
                     .unwrap_or(false);
@@ -887,6 +890,8 @@ impl McpServer {
 
             let is_indexed = *lock_or_recover(&self.indexed, "indexed");
             if !is_indexed {
+                // INDEXER-ONLY (startup write-path prep): secondary-instance
+                // status probe on the indexer connection, before write tasks.
                 let has_existing = queries::get_index_status(self.db.conn(), false)
                     .map(|s| s.files_count > 0)
                     .unwrap_or(false);
@@ -1477,7 +1482,8 @@ impl McpServer {
     }
 
     /// Try lazy loading: if model was None but cache now has files, load it.
-    /// Called at the start of semantic search / find_similar_code.
+    /// Called from dispatch_tool ahead of the match for semantic search /
+    /// find_similar_code (A4 migration: the QueryCtx handlers stay pure-read).
     pub(super) fn try_lazy_load_model(&self) {
         let needs_load = lock_or_recover(&self.embedding_model, "embedding_model").is_none();
         if !needs_load {
@@ -1528,6 +1534,8 @@ impl McpServer {
         if !self.is_primary() {
             let is_indexed = *lock_or_recover(&self.indexed, "indexed");
             if !is_indexed {
+                // INDEXER-ONLY (write-path precondition): gates indexing
+                // decisions (ensure_indexed), not a query-tool path.
                 let has_data = queries::get_index_status(self.db.conn(), false)
                     .map(|s| s.files_count > 0)
                     .unwrap_or(false);
@@ -1576,6 +1584,8 @@ impl McpServer {
         // answer from it read-only instead, the way a secondary does, until the
         // session restarts on the newer version.
         if !self.may_write_index() {
+            // INDEXER-ONLY (write-path precondition): gates indexing
+            // decisions (ensure_indexed), not a query-tool path.
             let has_data = queries::get_index_status(self.db.conn(), false)
                 .map(|s| s.files_count > 0)
                 .unwrap_or(false);
@@ -1592,6 +1602,8 @@ impl McpServer {
             // Check whether the DB already has data (e.g. snapshot installed in
             // from_project_root before this connection was opened). If so, run
             // incremental (drift-correction) instead of a full reindex.
+            // INDEXER-ONLY (write-path precondition): gates indexing
+            // decisions (ensure_indexed), not a query-tool path.
             let has_existing = queries::get_index_status(self.db.conn(), false)
                 .map(|s| s.files_count > 0)
                 .unwrap_or(false);
@@ -2163,6 +2175,8 @@ impl McpServer {
 
         match uri {
             "code-graph://project-summary" => {
+                // INDEXER-ONLY (protocol resource layer): status probe for
+                // code-graph:// resources, outside the query-tool dispatch.
                 let status = match queries::get_index_status(self.db.conn(), self.is_watching()) {
                     Ok(s) => s,
                     Err(e) => {
@@ -2676,18 +2690,27 @@ impl McpServer {
             ));
         }
 
+        // A4 migration: the lazy model loader downloads + kicks background
+        // index embedding (write side) — it stays a server concern, run here
+        // ahead of the match for exactly the two tools whose migrated
+        // handlers used to call it as their first line (search.rs /
+        // advanced.rs); the QueryCtx handlers stay pure-read.
+        if name == "semantic_code_search" || name == "find_similar_code" {
+            self.try_lazy_load_model();
+        }
+
         let value = match name {
-            "semantic_code_search" => self.tool_semantic_search(args),
+            "semantic_code_search" => q.tool_semantic_search(args),
             "get_call_graph" => q.tool_get_call_graph(args),
             "find_http_route" | "trace_http_chain" => q.tool_trace_http_chain(args),
-            "get_ast_node" | "read_snippet" => self.tool_get_ast_node(args, &stale_inputs),
+            "get_ast_node" | "read_snippet" => q.tool_get_ast_node(args, &stale_inputs),
             "start_watch" => self.tool_start_watch(),
             "stop_watch" => self.tool_stop_watch(),
             "get_index_status" => self.tool_get_index_status(),
             "rebuild_index" => self.tool_rebuild_index(args),
             "module_overview" => q.tool_module_overview(args),
             "dependency_graph" => q.tool_dependency_graph(args),
-            "find_similar_code" => self.tool_find_similar_code(args),
+            "find_similar_code" => q.tool_find_similar_code(args),
             "project_map" => q.tool_project_map(args),
             "ast_search" => q.tool_ast_search(args),
             "find_references" => q.tool_find_references(args),

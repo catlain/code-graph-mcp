@@ -35,7 +35,7 @@ pub(in crate::mcp::server) enum ImpactSeed {
     NameInFile,
 }
 
-impl McpServer {
+impl QueryCtx {
     /// `get_ast_node` / `read_snippet`. `stale_inputs`: the files
     /// dispatch_tool classified as changed on disk for this call and queued —
     /// for a node in one of them the answer is the stored snapshot, not a cut
@@ -148,7 +148,7 @@ impl McpServer {
             // name nothing is qualified-named is its last part, where this said
             // "not found" (D#435).
             let (sym, exact_qualified) =
-                match crate::resolve::select_symbol(self.db.conn(), typed, None)? {
+                match crate::resolve::select_symbol(self.conn(), typed, None)? {
                     Ok(selection) => (
                         selection.lookup_name,
                         selection.lookup == crate::resolve::SymbolLookup::ExactQualified,
@@ -173,20 +173,20 @@ impl McpServer {
             // `use std::mem::take` the project's own `fn take` read as ambiguous
             // with `<external>` offered as the file to disambiguate BY. `callgraph`
             // and `impact` were fixed then; `get_ast_node` was still exposed.
-            if let Some(cands) = crate::resolve::detect_ambiguity(self.db.conn(), sym)? {
+            if let Some(cands) = crate::resolve::detect_ambiguity(self.conn(), sym)? {
                 return Ok(crate::resolve::ambiguity_response(sym, &cands));
             }
             // The same candidates `detect_ambiguity` counted, so 0 or 1 here.
             // None: test code's definitions, where this said "not found" of a
             // name the index has (D#446).
-            let mut preferred = crate::resolve::preferred_definitions(self.db.conn(), sym)?;
+            let mut preferred = crate::resolve::preferred_definitions(self.conn(), sym)?;
             if preferred.is_empty() {
                 preferred = if exact_qualified {
                     // The one definition `select_symbol` found, which
                     // `find_references` and `get_call_graph` answer: chosen
                     // by location, where the test rule above goes by name too
                     // (`Job.test_step` in `src/` beside a test file's twin).
-                    crate::resolve::selectable_qualified_definitions(self.db.conn(), sym, None)?
+                    crate::resolve::selectable_qualified_definitions(self.conn(), sym, None)?
                         .into_iter()
                         .map(|c| crate::storage::queries::NameCandidate {
                             name: c.node.name,
@@ -197,7 +197,7 @@ impl McpServer {
                         })
                         .collect()
                 } else {
-                    crate::resolve::test_code_definitions(self.db.conn(), sym)?
+                    crate::resolve::test_code_definitions(self.conn(), sym)?
                 };
                 if preferred.len() > 1 {
                     return Ok(crate::resolve::ambiguity_response(sym, &preferred));
@@ -225,7 +225,7 @@ impl McpServer {
         let symbol_name =
             symbol_name.ok_or_else(|| anyhow!("symbol_name is required when using file_path"))?;
 
-        let nodes = queries::get_nodes_by_file_path(self.db.conn(), file_path)?;
+        let nodes = queries::get_nodes_by_file_path(self.conn(), file_path)?;
         if nodes.is_empty() {
             return Err(anyhow!("File '{}' not found in index. Check that the path is relative to the project root and the file has been indexed.", file_path));
         }
@@ -309,9 +309,9 @@ impl McpServer {
                 if include_refs {
                     use crate::domain::REL_CALLS as CALLS;
                     let callees =
-                        queries::get_edge_targets_with_files(self.db.conn(), n.id, CALLS)?;
+                        queries::get_edge_targets_with_files(self.conn(), n.id, CALLS)?;
                     let callers =
-                        queries::get_edge_sources_with_files(self.db.conn(), n.id, CALLS)?;
+                        queries::get_edge_sources_with_files(self.conn(), n.id, CALLS)?;
                     result["calls"] = json!(callees
                         .into_iter()
                         .map(|(name, file)| json!({"name": name, "file": file}))
@@ -442,7 +442,7 @@ impl McpServer {
         min_confidence_rank: u8,
         stale_inputs: &std::collections::HashSet<String>,
     ) -> Result<serde_json::Value> {
-        let nf = queries::get_node_with_file_by_id(self.db.conn(), node_id)?
+        let nf = queries::get_node_with_file_by_id(self.conn(), node_id)?
             .ok_or_else(|| anyhow!(
                 "Node {} not found in index. node_ids are rebuild-scoped — a reindex (file change, incremental update, or rebuild_index) may have renumbered nodes. Re-resolve by calling get_ast_node(symbol_name, file_path) or semantic_code_search to obtain a current node_id.",
                 node_id
@@ -491,8 +491,8 @@ impl McpServer {
 
         if include_refs {
             use crate::domain::REL_CALLS as CALLS;
-            let callees = queries::get_edge_targets_with_files(self.db.conn(), node.id, CALLS)?;
-            let callers = queries::get_edge_sources_with_files(self.db.conn(), node.id, CALLS)?;
+            let callees = queries::get_edge_targets_with_files(self.conn(), node.id, CALLS)?;
+            let callers = queries::get_edge_sources_with_files(self.conn(), node.id, CALLS)?;
             result["calls"] = json!(callees
                 .into_iter()
                 .map(|(name, file)| json!({"name": name, "file": file}))
@@ -561,7 +561,7 @@ impl McpServer {
     ) -> Result<()> {
         const IMPACT_DEPTH: i32 = 3;
         let caller_set = crate::graph::routes::get_callers_with_route_info_seeded(
-            self.db.conn(),
+            self.conn(),
             seed,
             IMPACT_DEPTH,
             min_confidence_rank,
@@ -587,12 +587,12 @@ impl McpServer {
             .map(|c| c.node_id)
             .collect();
         let ambiguous_callers_excluded = crate::graph::query::count_suppressed_seed_edges_seeded(
-            self.db.conn(),
+            self.conn(),
             seed,
             crate::graph::query::Direction::Callers,
             min_confidence_rank,
         )? + crate::graph::query::count_suppressed_into(
-            self.db.conn(),
+            self.conn(),
             &caller_ids,
             min_confidence_rank,
         )?;
@@ -645,7 +645,7 @@ impl McpServer {
             let mut seen: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
             for r in crate::storage::queries::get_incoming_references(
-                self.db.conn(),
+                self.conn(),
                 node_id,
                 Some(crate::domain::REL_REFERENCES),
             )? {

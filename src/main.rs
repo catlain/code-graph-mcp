@@ -131,10 +131,31 @@ fn main() -> Result<()> {
     let quiet_flag = args
         .iter()
         .any(|a| a == "--quiet" || a == "-q" || a == "--quiet=true");
-    if !matches!(
-        subcommand,
-        Some("serve") | None | Some("--help" | "-h" | "help") | Some("--version" | "-V")
-    ) {
+    // Daemon-only subscriber binding (design D7). The worker guard stays
+    // alive for the whole daemon run: bound in the let-arm below, read once
+    // by the `is_none()` check, dropped when main() returns.
+    let daemon_log_guard: Option<tracing_appender::non_blocking::WorkerGuard> =
+        if subcommand == Some("daemon") {
+            // C-log fix (design D7): the daemon binds its OWN subscriber — stderr
+            // plus a daily-rotating file layer under
+            // `%LOCALAPPDATA%\code-graph\logs\`, both defaulting to "info"
+            // (`RUST_LOG` still overrides). Riding the shared `init_tracing("warn")`
+            // below filtered out exactly the info-level events the daemon's
+            // operational log exists to capture. And this must stay an *instead*
+            // of the shared binding, never in addition to it: a second
+            // `try_init` after any binding is a swallowed no-op (fails silently).
+            // The returned worker guard must outlive the daemon run loop or
+            // buffered log lines are dropped.
+            init_daemon_tracing()
+        } else {
+            None
+        };
+    if daemon_log_guard.is_none()
+        && !matches!(
+            subcommand,
+            Some("serve") | None | Some("--help" | "-h" | "help") | Some("--version" | "-V")
+        )
+    {
         init_tracing(if quiet_flag { "error" } else { "warn" });
     }
 
@@ -752,6 +773,46 @@ fn init_tracing(default_level: &str) {
         .with_target(false)
         .with_writer(io::stderr)
         .try_init();
+}
+
+/// Daemon-only subscriber binding (design D7): `registry()` with two fmt
+/// layers — stderr and a daily-rotating file under
+/// `%LOCALAPPDATA%\code-graph\logs\` — behind one shared `EnvFilter`
+/// defaulting to "info" (`RUST_LOG` overrides both layers together).
+/// Called INSTEAD of `init_tracing("warn")` for the daemon subcommand;
+/// never chained after it (see the dispatch comment). With `LOCALAPPDATA`
+/// unset (non-Windows dev shells) the file layer is dropped and only
+/// stderr is bound — best-effort, same as [`code_graph_mcp::daemon::log`].
+/// The worker guard keeps the non-blocking writer thread alive; the caller
+/// must hold it for the daemon's whole lifetime.
+fn init_daemon_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let stderr_layer = tracing_subscriber::fmt::layer()
+        .with_writer(io::stderr)
+        .with_ansi(false);
+    let registry = tracing_subscriber::registry().with(filter).with(stderr_layer);
+    match code_graph_mcp::daemon::runlog::open_daily_run_log() {
+        Some(appender) => {
+            let (writer, guard) = tracing_appender::non_blocking(appender);
+            let file_layer = tracing_subscriber::fmt::layer()
+                .with_writer(move || writer.clone())
+                .with_ansi(false);
+            if let Err(err) = registry.with(file_layer).try_init() {
+                eprintln!("[code-graph] daemon tracing bind failed: {err}");
+                return None;
+            }
+            Some(guard)
+        }
+        None => {
+            if let Err(err) = registry.try_init() {
+                eprintln!("[code-graph] daemon tracing bind failed: {err}");
+            }
+            None
+        }
+    }
 }
 
 fn run_serve(project_root_override: Option<std::path::PathBuf>) -> Result<()> {

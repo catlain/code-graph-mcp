@@ -26,6 +26,7 @@ pub mod http;
 pub mod log;
 pub mod normalize;
 pub mod registry;
+pub mod runlog;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

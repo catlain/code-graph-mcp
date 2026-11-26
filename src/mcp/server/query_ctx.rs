@@ -22,13 +22,15 @@
 //! so tools answer exactly as they did before the split.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use rusqlite::Connection;
 
 use super::stale_signal::StaleSignal;
 use super::{CacheState, FuzzyResolution, McpServer, CODE_GRAPH_DIR};
+use crate::embedding::model::EmbeddingModel;
+use crate::mcp::metrics::SessionMetrics;
 use crate::storage::db::Database;
 
 /// Tools whose file-path ARGUMENT dispatch_tool classifies for freshness
@@ -63,6 +65,16 @@ pub(crate) struct QueryCtx {
     /// for the node-id cross-generation hint (2.4) and the `_index_stale`
     /// trio (4.2).
     pub(crate) stale: Arc<StaleSignal>,
+    /// Shared embedding model cell — the SAME `Arc` the server holds. The
+    /// query side only embeds query strings (vec search read path); model
+    /// download + background index embedding stay on the server/actor write
+    /// side, so handing this cell to the context does not widen the write
+    /// boundary (A4 migration, design D3).
+    pub(crate) embedding_model: Arc<Mutex<Option<EmbeddingModel>>>,
+    /// Shared session metrics cell — the SAME `Arc` the server holds, so
+    /// search metrics recorded from the query path keep landing in the same
+    /// session summary the server flushes at shutdown (A4 migration).
+    pub(crate) metrics: Arc<Mutex<SessionMetrics>>,
 }
 
 impl QueryCtx {
@@ -71,6 +83,13 @@ impl QueryCtx {
     /// silently mutating the index.
     pub(crate) fn conn(&self) -> &Connection {
         self.db.conn()
+    }
+
+    /// Whether the vec0 extension is usable on the read replica. Same
+    /// detection as the write-role handle; vec-aware query tools branch on
+    /// this instead of reaching into the private `db` field.
+    pub(crate) fn vec_enabled(&self) -> bool {
+        self.db.vec_enabled()
     }
 
     /// The read-only index handle for the freshness classifier
@@ -129,6 +148,8 @@ impl McpServer {
             project_root: self.project_root.clone(),
             cache: Arc::clone(&self.cache),
             stale: Arc::clone(&self.stale),
+            embedding_model: Arc::clone(&self.embedding_model),
+            metrics: Arc::clone(&self.metrics),
         })
     }
 }

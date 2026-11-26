@@ -694,17 +694,3 @@ impl QueryCtx {
         .output)
     }
 }
-
-impl McpServer {
-    /// Transitional thin wrapper (2.2): `find_references` and
-    /// `get_ast_node` still live on the server until the 2.4 move brings
-    /// them onto QueryCtx; this delegates so the shared helper keeps a
-    /// single real implementation.
-    pub(in crate::mcp::server) fn empty_result_boundaries(
-        &self,
-        symbol: &str,
-        near: &[i64],
-    ) -> Result<Option<serde_json::Value>> {
-        self.query_ctx()?.empty_result_boundaries(symbol, near)
-    }
-}

@@ -93,6 +93,7 @@ tree-sitter-json = "0.24.8"
 # because the proposal came from a grep whose output was truncated at the test
 # call sites — the next round should not re-derive it.
 tempfile = "3"
+tracing-appender = "0.2.5"
 
 [build-dependencies]
 cc = "1"

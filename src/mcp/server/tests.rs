@@ -2550,7 +2550,7 @@ fn test_read_snippet_handles_missing_node() {
 /// writing the real thing.
 ///
 /// Mutation-verified: commenting out the `starts_with(&root_canonical)`
-/// early-return in `McpServer::read_source_context` turns this test RED
+/// early-return in `QueryCtx::read_source_context` turns this test RED
 /// (the secret file's contents come back in `code_content`).
 ///
 /// The traversal path is injected straight into the index because that is

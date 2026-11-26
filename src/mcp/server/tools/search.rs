@@ -20,7 +20,7 @@ struct Candidate {
     adjusted_score: f64,
 }
 
-impl McpServer {
+impl QueryCtx {
     pub(in crate::mcp::server) fn tool_semantic_search(
         &self,
         args: &serde_json::Value,
@@ -79,12 +79,10 @@ impl McpServer {
             1 => 0.7,
             2 => 0.85,
             _ => 1.0,
-        };
-
-        // Lazy model loading: pick up model if downloaded in background
-        self.try_lazy_load_model();
-
-        // (daemon-query-actorization 2.1) freshness gate moved to dispatch_tool.
+        }; // (daemon-query-actorization 2.1) freshness gate moved to dispatch_tool.
+        // Lazy model loading moved to dispatch_tool (A4 migration): the
+        // handler stays pure-read; the server-side try_lazy_load_model runs
+        // ahead of the match for this tool.
 
         // vec0 KNN can't pre-filter on joined `nodes` columns, so language/node_type
         // filtering happens after the fetch (Phase 1 below). Widen the candidate pool
@@ -106,8 +104,8 @@ impl McpServer {
         let model_guard = lock_or_recover(&self.embedding_model, "embedding_model");
         // A loaded model over an index with no vectors yet is the FTS5 channel
         // alone (B7); a failed probe keeps the prior reading.
-        let channel = vector_channel(model_guard.is_some() && self.db.vec_enabled(), || {
-            queries::any_node_vector(self.db.conn()).unwrap_or(true)
+        let channel = vector_channel(model_guard.is_some() && self.vec_enabled(), || {
+            queries::any_node_vector(self.conn()).unwrap_or(true)
         });
         let vector_available = channel == VectorChannel::Ready;
         let query_embedding: Option<Vec<f32>> = match *model_guard {
@@ -124,7 +122,7 @@ impl McpServer {
         // The trailing `Option<&str>` is the text channel's "I never ran" reason.
         type NotSearched = Option<&'static str>;
         let retrieve = |fetch: i64| -> Result<(Fused, Fused, bool, NotSearched)> {
-            let fts_result = queries::fts5_search(self.db.conn(), query, fetch)?;
+            let fts_result = queries::fts5_search(self.conn(), query, fetch)?;
             // Both widening arms feed one flag; `FtsResult::is_widened_match`
             // carries the rationale and the two surface consequences.
             let or_fallback = fts_result.is_widened_match();
@@ -140,7 +138,7 @@ impl McpServer {
                 })
                 .collect();
             let vec_search: Fused = match &query_embedding {
-                Some(embedding) => queries::vector_search(self.db.conn(), embedding, fetch)?
+                Some(embedding) => queries::vector_search(self.conn(), embedding, fetch)?
                     .iter()
                     // Convert distance to similarity: 1.0 - distance (L2-normalized vectors)
                     .map(|(node_id, distance)| crate::search::fusion::SearchResult {
@@ -316,7 +314,7 @@ impl McpServer {
             // Batch-fetch all candidate nodes with file info (single query instead of N+1)
             let candidate_ids: Vec<i64> = fused.iter().map(|r| r.node_id).collect();
             let nodes_with_files =
-                queries::get_nodes_with_files_by_ids(self.db.conn(), &candidate_ids)?;
+                queries::get_nodes_with_files_by_ids(self.conn(), &candidate_ids)?;
             // Lookup by node_id; the fused order drives iteration below.
             let mut nwf_map: std::collections::HashMap<i64, queries::NodeWithFile> =
                 nodes_with_files
@@ -1269,6 +1267,8 @@ mod tests {
 
         let top_relevance = |q: &str| -> f64 {
             let out = server
+                .query_ctx()
+                .unwrap()
                 .tool_semantic_search(&json!({"query": q, "top_k": 5, "skip_indexing": true}))
                 .unwrap();
             let results = out["results"].as_array().cloned().unwrap_or_default();
@@ -1308,6 +1308,8 @@ mod tests {
         let project = noise_dominated_project();
         let server = indexed_server(&project);
         let out = server
+            .query_ctx()
+            .unwrap()
             .tool_semantic_search(&json!({"query": "widget", "top_k": 3, "skip_indexing": true}))
             .unwrap();
         let results = out["results"].as_array().cloned().unwrap_or_default();
@@ -1332,6 +1334,8 @@ mod tests {
         let project = noise_dominated_project();
         let server = indexed_server(&project);
         let out = server
+            .query_ctx()
+            .unwrap()
             .tool_semantic_search(
                 &json!({"query": "widgetonly", "top_k": 5, "skip_indexing": true}),
             )
@@ -1605,6 +1609,8 @@ mod tests {
             "precondition: nothing embedded"
         );
         let out = server
+            .query_ctx()
+            .unwrap()
             .tool_semantic_search(&json!({ "query": "widget" }))
             .unwrap();
         assert_eq!(out["search_mode"], "fts_only", "{out}");
@@ -1721,6 +1727,8 @@ mod tests {
         }
         let server = indexed_server(&project);
         let out = server
+            .query_ctx()
+            .unwrap()
             .tool_semantic_search(&json!({
                 "query": "widget", "top_k": 3, "skip_indexing": true
             }))
@@ -1768,6 +1776,8 @@ mod tests {
         let project = saturating_pool_project(420, &[("carrier_box", 80)]);
         let server = indexed_server(&project);
         let out = server
+            .query_ctx()
+            .unwrap()
             .tool_semantic_search(&json!({
                 "query": "widget", "language": "python", "top_k": 1, "skip_indexing": true
             }))
@@ -1807,6 +1817,8 @@ mod tests {
         let server = indexed_server(&project);
         let ask = |top_k: i64| {
             server
+                .query_ctx()
+                .unwrap()
                 .tool_semantic_search(&json!({
                     "query": "widget", "language": "python",
                     "top_k": top_k, "skip_indexing": true
@@ -1885,6 +1897,8 @@ mod tests {
         std::fs::write(src.join("carrier.py"), py).unwrap();
         let server = indexed_server(&project);
         let out = server
+            .query_ctx()
+            .unwrap()
             .tool_semantic_search(&json!({
                 "query": "widget", "language": "python", "top_k": 63, "skip_indexing": true
             }))
@@ -1933,6 +1947,8 @@ mod tests {
         let project = saturating_pool_project(420, &[("widget", 0)]);
         let server = indexed_server(&project);
         let out = server
+            .query_ctx()
+            .unwrap()
             .tool_semantic_search(&json!({
                 "query": "widget", "language": "python", "top_k": 2, "skip_indexing": true
             }))
@@ -2012,6 +2028,8 @@ mod tests {
         let project = saturating_pool_project(1600, &[("widget", 0)]);
         let server = indexed_server(&project);
         let out = server
+            .query_ctx()
+            .unwrap()
             .tool_semantic_search(&json!({
                 "query": "widget", "language": "python", "top_k": 100, "skip_indexing": true
             }))
@@ -2050,6 +2068,8 @@ mod tests {
         let project = saturating_pool_project(3, &[("widget", 0)]);
         let server = indexed_server(&project);
         let out = server
+            .query_ctx()
+            .unwrap()
             .tool_semantic_search(&json!({
                 "query": "widget", "language": "python", "top_k": 5, "skip_indexing": true
             }))
@@ -2078,6 +2098,8 @@ mod tests {
         let project = saturating_pool_project(120, &[("carrier_box", 80)]);
         let server = indexed_server(&project);
         let out = server
+            .query_ctx()
+            .unwrap()
             .tool_semantic_search(&json!({
                 "query": "widget", "language": "python", "top_k": 2, "skip_indexing": true
             }))

@@ -14,13 +14,14 @@ use super::super::*;
 use super::callgraph::attach_truncation_flags;
 use crate::domain::default_dead_code_ignores;
 
-impl McpServer {
+impl QueryCtx {
     pub(in crate::mcp::server) fn tool_find_similar_code(
         &self,
         args: &serde_json::Value,
     ) -> Result<serde_json::Value> {
-        self.try_lazy_load_model();
-        // (2.1) freshness gate moved to dispatch_tool.
+        // (2.1) freshness gate moved to dispatch_tool. Lazy model loading moved
+        // to dispatch_tool (A4 migration): the handler stays pure-read; the
+        // server-side try_lazy_load_model runs ahead of the match for this tool.
 
         // Accept node_id directly, or resolve from symbol_name. Treat empty
         // symbol_name as absent — without this, the error message echoes
@@ -37,16 +38,16 @@ impl McpServer {
             // same word reported the ambiguity — the CLI half of this pair had
             // the identical defect (2026-08-16 audit §四). `node_id` above is the
             // escape hatch the response points at.
-            if let Some(cands) = crate::resolve::detect_ambiguity(self.db.conn(), name)? {
+            if let Some(cands) = crate::resolve::detect_ambiguity(self.conn(), name)? {
                 return Ok(crate::resolve::ambiguity_response(name, &cands));
             }
             // The definition the ambiguity check cleared, not the lowest id (a
             // README heading); a test-only name keeps the raw first row.
-            let preferred = crate::resolve::preferred_definitions(self.db.conn(), name)?
+            let preferred = crate::resolve::preferred_definitions(self.conn(), name)?
                 .first()
                 .map(|c| c.node_id);
             match preferred.map_or_else(
-                || queries::get_first_node_id_by_name(self.db.conn(), name),
+                || queries::get_first_node_id_by_name(self.conn(), name),
                 |id| Ok(Some(id)),
             )? {
                 Some(id) => id,
@@ -59,21 +60,21 @@ impl McpServer {
         let max_distance = arg_f64(args, "max_distance", 0.8)?;
 
         // Check if embeddings are available
-        if !self.db.vec_enabled() {
+        if !self.vec_enabled() {
             return Err(anyhow!(
                 "Embedding not available. Build with --features embed-model."
             ));
         }
 
         // Check if any embeddings exist at all
-        let (embedded_count, total_nodes) = queries::count_nodes_with_vectors(self.db.conn())?;
+        let (embedded_count, total_nodes) = queries::count_nodes_with_vectors(self.conn())?;
         if embedded_count == 0 {
             return Err(anyhow!("No embeddings found ({} nodes indexed, 0 embedded). The embedding model may not be loaded — restart the MCP server with the embed-model feature enabled. Alternative: use semantic_code_search with a descriptive query to find similar code by text matching.", total_nodes));
         }
 
         // Get the node's embedding
         let embedding: Vec<f32> = {
-            let bytes = queries::get_node_embedding(self.db.conn(), node_id)
+            let bytes = queries::get_node_embedding(self.conn(), node_id)
                 .map_err(|_| anyhow!("No embedding found for node_id {}. Node may not have been embedded yet ({}/{} nodes embedded).", node_id, embedded_count, total_nodes))?;
             bytemuck::cast_slice(&bytes).to_vec()
         };
@@ -83,7 +84,7 @@ impl McpServer {
         // whether the cutoff actually dropped results. Shared over-fetch policy with
         // the CLI `similar` twin (single source of truth, avoids CLI↔MCP drift).
         let fetch_count = crate::domain::similar_fetch_count(top_k);
-        let results = queries::vector_search(self.db.conn(), &embedding, fetch_count)?;
+        let results = queries::vector_search(self.conn(), &embedding, fetch_count)?;
 
         // Split raw (self excluded) from cutoff-filtered candidates so we can
         // report whether max_distance is hiding matches.
@@ -100,7 +101,7 @@ impl McpServer {
         let cutoff_dropped = raw_non_self.len() - candidates.len();
         let candidate_ids: Vec<i64> = candidates.iter().map(|(id, _)| *id).collect();
         let nodes_with_files =
-            queries::get_nodes_with_files_by_ids(self.db.conn(), &candidate_ids)?;
+            queries::get_nodes_with_files_by_ids(self.conn(), &candidate_ids)?;
         let node_map: std::collections::HashMap<i64, &queries::NodeWithFile> =
             nodes_with_files.iter().map(|nf| (nf.node.id, nf)).collect();
 
