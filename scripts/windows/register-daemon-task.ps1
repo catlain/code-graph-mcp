@@ -3,6 +3,13 @@
 # Combined with MultipleInstances=IgnoreNew this is the crash watchdog:
 # if the daemon process dies, the next repetition relaunches it.
 #
+# The default -ExePath is the fork deployment name
+# (~/.cache/code-graph/bin/code-graph-mcp-fork.exe; see README "HTTP daemon
+# deployment"). Do NOT point the task at the upstream fixed-name binary in
+# the same directory: the npm wrapper's auto-update manages that file and the
+# upstream build does not understand the `daemon` subcommand, so the task
+# would relaunch a process that errors out immediately every repeat tick.
+#
 # Hidden-window strategy (verified on this machine, 2026, Windows 11 build 26100):
 #   `conhost.exe --headless cmd /c "echo > marker"` produced the marker file
 #   with no console host attached to the caller (probe script + marker check).
@@ -20,7 +27,7 @@
 param(
     [switch]$Unregister,
     [string]$TaskName = "code-graph-daemon",
-    [string]$ExePath = "$env:USERPROFILE\.cache\code-graph\bin\code-graph-mcp.exe",
+    [string]$ExePath = "$env:USERPROFILE\.cache\code-graph\bin\code-graph-mcp-fork.exe",
     [int]$Port = 7717,
     [int]$RepeatMinutes = 5,
     [switch]$StartNow

@@ -705,13 +705,17 @@ replacement temporary:
   discovery chain: it cannot be rejected as stale, and auto-update (which only
   writes the fixed name) cannot overwrite it.
 
-The upstream binary stays untouched, so the global stdio entry
-(`command: "code-graph-mcp"`) keeps resolving through the wrapper exactly as
-before — sessions in projects that have not migrated to the `url` entry fall
-back to stdio with the upstream build. (If you must run the fork in place
-instead: keep the equal-or-newer version gate in mind and keep the replaced
-file as `code-graph-mcp.exe.bak` for rollback — but expect auto-update to
-overwrite it on the next upstream release.)
+The upstream binary stays untouched, but the global stdio entry must be
+repointed at the fork binary (see step 5 in the deployment steps): the
+upstream build and the fork carry different index schemas, so an unmigrated
+session still resolving through the wrapper would trigger a full re-index on
+the same project root the daemon is serving — the two would alternate full
+rebuilds (~14 minutes each on a large project). With `command` pointing at
+`code-graph-mcp-fork.exe`, sessions in projects that have not migrated to
+the `url` entry fall back to stdio with the fork build. (If you must run the
+fork in place instead: keep the equal-or-newer version gate in mind and keep
+the replaced file as `code-graph-mcp.exe.bak` for rollback — but expect
+auto-update to overwrite it on the next upstream release.)
 
 ### Deployment steps
 
@@ -741,7 +745,30 @@ overwrite it on the next upstream release.)
    `-Unregister` removes the task. Verify the daemon is listening:
    `curl -m 10 http://127.0.0.1:7717/health` should return HTTP 200.
 
-5. **Migrate each project** by adding a `url` entry to the project's
+5. **Repoint the global stdio entry** in `~/.pi/agent/mcp.json` at the fork
+   binary: change `command` to the absolute path of the fork exe, keep
+   `args` as `["serve"]` and `exposure` as `direct`:
+
+   ```json
+   {
+     "mcpServers": {
+       "code-graph": {
+         "command": "C:\\Users\\<you>\\.cache\\code-graph\\bin\\code-graph-mcp-fork.exe",
+         "args": ["serve"],
+         "exposure": "direct"
+       }
+     }
+   }
+   ```
+
+   Do this before any unmigrated session opens: worktrees, sessions in
+   subdirectories, and other projects without a `url` entry all resolve
+   through this one global entry, and the upstream build it used to launch
+   carries a different index schema than the fork — on a shared project root
+   the two would keep triggering full re-indexes against each other (~14
+   minutes each on a large project).
+
+6. **Migrate each project** by adding a `url` entry to the project's
    `.pi/mcp.json` (project entries override the same-named global entry):
 
    ```json
@@ -757,9 +784,9 @@ overwrite it on the next upstream release.)
 
    Example: a project at `D:\Project\foo` encodes `root` as
    `D%3A%5CProject%5Cfoo`. The global stdio entry stays in place, so projects
-   without a `url` entry keep using stdio.
+   without a `url` entry keep using stdio with the fork build.
 
-6. **Restart the sessions** and check `/mcp`: migrated projects should show
+7. **Restart the sessions** and check `/mcp`: migrated projects should show
    the `url` transport.
 
 > The project must already be trusted by pi, and every project gets one full
@@ -769,7 +796,8 @@ overwrite it on the next upstream release.)
 
 ### Rollback
 
-Remove the project's `url` entry from `.pi/mcp.json` and restart the session —
+Remove the project's `url` entry from `.pi/mcp.json`, repoint the global
+stdio entry's `command` back to `code-graph-mcp`, and restart the session —
 it falls back to the global stdio entry immediately. To retire the daemon
 itself: `scripts/windows/register-daemon-task.ps1 -Unregister` (optionally
 restore the upstream binary from `.bak` if you used the in-place variant).
