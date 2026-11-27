@@ -29,9 +29,10 @@ use std::any::Any;
 use std::panic::AssertUnwindSafe;
 
 /// Extract the human-readable message from a caught panic payload — same
-/// downcast chain the transport-level guard in src/main.rs uses, so the two
-/// firewalls report panics in one shape.
-pub(super) fn panic_message(payload: &(dyn Any + Send)) -> String {
+/// downcast chain the transport-level guard in src/main.rs uses, so every
+/// firewall reports panics in one shape (D5: single source, `pub(crate)`
+/// so the daemon HTTP transport reaches it too).
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
     payload
         .downcast_ref::<&str>()
         .map(|s| (*s).to_string())

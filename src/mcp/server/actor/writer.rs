@@ -5,6 +5,7 @@
 //!
 //! See `actor.rs` for the design (D1, queue policy, coalescing).
 
+use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -111,22 +112,12 @@ pub(super) fn actor_loop(deps: ActorDeps) {
                         is_primary.load(Ordering::Acquire),
                     )
                 }));
-                let outcome = match outcome {
-                    Ok(inner) => inner.map_err(|e| format!("{e:#}")),
-                    Err(panic) => {
-                        let msg = panic_message(panic.as_ref());
-                        tracing::error!("[actor-panic] rebuild_index: {msg}");
-                        // The uncommitted transaction rolled back on unwind
-                        // (rusqlite), but the snapshot is unverified —
-                        // disclose it stale until the next successful write;
-                        // the next query classifies those files Reindex
-                        // again.
-                        stale.mark_unqueued();
-                        Err(format!(
-                            "the index actor panicked while rebuilding: {msg}"
-                        ))
-                    }
-                };
+                let outcome = finish_command_outcome(
+                    outcome,
+                    &stale,
+                    "rebuild_index",
+                    "while rebuilding",
+                );
                 let _ = reply.send(outcome);
                 // Same batch-boundary marker as a refresh batch (D8): a
                 // rebuild that hangs stops advancing it.
@@ -159,20 +150,41 @@ pub(super) fn actor_loop(deps: ActorDeps) {
                     }
                     panic!("PanicProbe: deliberate panic in the actor loop");
                 }));
-                let outcome = match outcome {
-                    Ok(inner) => inner.map_err(|e| format!("{e:#}")),
-                    Err(panic) => {
-                        let msg = panic_message(panic.as_ref());
-                        tracing::error!("[actor-panic] panic_probe: {msg}");
-                        stale.mark_unqueued();
-                        Err(format!(
-                            "the index actor panicked while handling a command: {msg}"
-                        ))
-                    }
-                };
+                let outcome = finish_command_outcome(
+                    outcome,
+                    &stale,
+                    "panic_probe",
+                    "while handling a command",
+                );
                 let _ = reply.send(outcome);
                 last_batch_finished_ms.store(unix_ms(), Ordering::Release);
             }
+        }
+    }
+}
+
+/// Shared tail of the two command outcome matches (D6): normalize a
+/// `catch_unwind` outcome into the reply type — `Ok(inner)` maps the inner
+/// error to its `Display` chain; `Err(panic)` logs the actor panic, arms
+/// the stale disclosure and becomes the Err reply. The uncommitted
+/// transaction rolled back on unwind (rusqlite), but the snapshot is
+/// unverified — disclose it stale until the next successful write; the
+/// next query classifies those files Reindex again. `reply.send` and the
+/// batch-boundary `last_batch_finished_ms` store stay at the call sites
+/// (they differ per branch).
+fn finish_command_outcome<T>(
+    outcome: Result<anyhow::Result<T>, Box<dyn Any + Send>>,
+    stale: &StaleSignal,
+    log_label: &str,
+    panic_reply: &str,
+) -> Result<T, String> {
+    match outcome {
+        Ok(inner) => inner.map_err(|e| format!("{e:#}")),
+        Err(panic) => {
+            let msg = panic_message(panic.as_ref());
+            tracing::error!("[actor-panic] {log_label}: {msg}");
+            stale.mark_unqueued();
+            Err(format!("the index actor panicked {panic_reply}: {msg}"))
         }
     }
 }

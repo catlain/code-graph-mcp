@@ -4,13 +4,14 @@
 //! `handle_message`, with any panic inside answering `-32603` while the
 //! worker keeps serving.
 
-use super::wire::{error_body, extract_request_id, panic_payload_message, read_body, respond};
+use super::wire::{error_body, extract_request_id, read_body, respond};
 use crate::daemon::normalize::normalize_root;
 use crate::daemon::registry::Registry;
 use crate::daemon::DaemonLog;
 use crate::mcp::protocol::{
     JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
 };
+use crate::mcp::server::panic_guard::panic_message;
 use serde_json::Value;
 use tiny_http::{Request, Response};
 
@@ -97,7 +98,7 @@ pub(super) fn handle_mcp(
     let reply = match outcome {
         Ok(reply) => reply,
         Err(panic) => {
-            let msg = panic_payload_message(&panic);
+            let msg = panic_message(panic.as_ref());
             tracing::error!("Panic handling request: {msg}");
             log.write(&format!("panic defense triggered: {msg}"));
             Reply::Json(error_body(

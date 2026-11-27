@@ -35,7 +35,9 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 mod actor;
 mod backfill;
 mod freshness;
-mod panic_guard;
+// `pub(crate)`: `panic_message` inside is the single panic-message source
+// crate-wide (D5) — the daemon HTTP transport reaches it from `src/daemon/`.
+pub(crate) mod panic_guard;
 use actor::ActorHandle;
 use freshness::{
     collect_result_paths, input_candidates, FreshnessDisclosure, RESULT_REFRESH_TOOLS,

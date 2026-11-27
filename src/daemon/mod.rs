@@ -45,6 +45,7 @@ pub use log::DaemonLog;
 
 use anyhow::Result;
 use clap::Parser;
+use crate::mcp::server::panic_guard::panic_message;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -146,7 +147,7 @@ fn serve(
     for worker in workers {
         let name = worker.thread().name().unwrap_or("<unnamed>").to_string();
         if let Err(payload) = worker.join() {
-            let summary = http::panic_payload_message(&payload);
+            let summary = panic_message(payload.as_ref());
             log.log_worker_death(&name, &summary);
             let message = format!(
                 "daemon: worker thread {name} died uncaught by its entry firewall; \
@@ -189,7 +190,7 @@ fn worker_entry_firewall(
 ) {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(worker));
     if let Err(payload) = outcome {
-        let summary = http::panic_payload_message(&payload);
+        let summary = panic_message(payload.as_ref());
         log.log_worker_death(thread_name, &summary);
         shutdown.store(true, Ordering::SeqCst);
         worker_died.store(true, Ordering::SeqCst);

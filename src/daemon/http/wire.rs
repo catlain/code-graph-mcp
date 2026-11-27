@@ -1,8 +1,7 @@
 //! Wire-level helpers for the daemon HTTP transport: body reading, id
-//! extraction, JSON-RPC envelopes, response assembly and panic payload
-//! decoding. Factored out of `http.rs` (file grew past the 300-line guard
-//! threshold); the `/mcp`/`/health` routing and the panic firewall stay in
-//! `http.rs`.
+//! extraction, JSON-RPC envelopes and response assembly. Factored out of
+//! `http.rs` (file grew past the 300-line guard threshold); the
+//! `/mcp`/`/health` routing and the panic firewall stay in `http.rs`.
 
 use serde_json::{json, Value};
 use std::io::Read;
@@ -55,23 +54,6 @@ pub(super) fn error_body(code: i32, message: &str, id: Value) -> String {
         "error": { "code": code, "message": message }
     })
     .to_string()
-}
-
-/// Unwind payload → message, same downcast chain as the stdio loop. The
-/// parameter is `&Box` on purpose: a `&Box<dyn Any + Send>` coerced to
-/// `&(dyn Any + Send)` LOSES the downcast ability on this toolchain
-/// (vtable mismatch — empirically verified; both downcasts return None
-/// through that coercion, while the Box-bound call path succeeds).
-// `pub(in crate::daemon)`: also re-exported by `super` (http.rs) for the
-// worker thread-entry firewall in `mod.rs` (D2).
-pub(in crate::daemon) fn panic_payload_message(
-    panic: &Box<dyn std::any::Any + Send>,
-) -> String {
-    panic
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "handler panicked".to_string())
 }
 
 pub(super) fn respond(
