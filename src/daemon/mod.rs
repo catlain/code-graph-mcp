@@ -38,6 +38,8 @@ mod tests_concurrency;
 mod tests_panic;
 #[cfg(test)]
 mod tests_shutdown;
+#[cfg(test)]
+mod tests_worker_death;
 
 pub use log::DaemonLog;
 
@@ -74,8 +76,20 @@ pub struct DaemonArgs {
 /// [`WORKER_THREADS`] workers. A bind failure is terminal: stderr message +
 /// non-zero exit via `Err`, no port fallback.
 pub fn run(args: DaemonArgs) -> Result<()> {
+    serve(args, DaemonLog::default_path(), registry::Registry::new)
+}
+
+/// Shared body of `run` and the cfg(test) entry below. The registry arrives
+/// as a FACTORY (not a ready instance) so the embedding-model load keeps its
+/// original ordering: built only AFTER a successful bind, a bind failure
+/// must not pay the model load. Test builds pass a factory that arms the
+/// D11 ② panic probe; production passes `Registry::new` untouched.
+fn serve(
+    args: DaemonArgs,
+    log: DaemonLog,
+    make_registry: impl FnOnce() -> registry::Registry,
+) -> Result<()> {
     let addr = format!("127.0.0.1:{}", args.port);
-    let log = DaemonLog::default_path();
 
     let server = match bind_server(&addr) {
         Ok(server) => server,
@@ -89,7 +103,7 @@ pub fn run(args: DaemonArgs) -> Result<()> {
     log.write(&format!("started listening on {addr}"));
     eprintln!("[code-graph] daemon listening on {addr}");
 
-    let registry = Arc::new(registry::Registry::new());
+    let registry = Arc::new(make_registry());
     // Shared shutdown flag: raised by the accept-thread-death path in
     // `on_recv_error` (http.rs) or by a worker's entry firewall below (D2).
     // Workers poll it between requests, so an in-flight request always
@@ -106,25 +120,19 @@ pub fn run(args: DaemonArgs) -> Result<()> {
             let log = log.clone();
             let shutdown = Arc::clone(&shutdown);
             let worker_died = Arc::clone(&worker_died);
+            let name = format!("daemon-worker-{i}");
             std::thread::Builder::new()
-                .name(format!("daemon-worker-{i}"))
+                .name(name.clone())
                 .spawn(move || {
-                    // D2: thread-entry firewall. A panic escaping
-                    // `worker_loop` is process-level failure: log it, raise
-                    // the flags, and return; the remaining workers see the
-                    // flag at their next poll and drain after any in-flight
-                    // request.
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // D2: thread-entry firewall — the real body lives in
+                    // `worker_entry_firewall` below (shared with the
+                    // regression tests). A panic escaping `worker_loop` is
+                    // process-level failure: log it, raise the flags, and
+                    // return; the remaining workers see the flag at their
+                    // next poll and drain after any in-flight request.
+                    worker_entry_firewall(&name, &log, &shutdown, &worker_died, || {
                         http::worker_loop(server, registry, log.clone(), shutdown.clone())
-                    }));
-                    if let Err(payload) = outcome {
-                        let name =
-                            std::thread::current().name().unwrap_or("<unnamed>").to_string();
-                        let summary = http::panic_payload_message(&payload);
-                        log.log_worker_death(&name, &summary);
-                        shutdown.store(true, Ordering::SeqCst);
-                        worker_died.store(true, Ordering::SeqCst);
-                    }
+                    });
                 })
                 .map_err(|e| anyhow::anyhow!("daemon: failed to spawn worker {i}: {e}"))
         })
@@ -162,6 +170,47 @@ pub fn run(args: DaemonArgs) -> Result<()> {
         anyhow::bail!("{message}");
     }
     Ok(())
+}
+
+/// The D2 thread-entry firewall body, extracted verbatim from `run`'s
+/// spawn closure so the regression tests (tests_worker_death.rs) call the
+/// REAL firewall instead of a mirror copy. Wraps `worker` in
+/// `catch_unwind`; a panic escaping it is process-level failure: one
+/// "worker thread died" event (thread name + panic summary), then BOTH
+/// flags raised in that order, then return — the caller joins the dead
+/// worker and turns the raised flags into the nonzero exit. The happy
+/// path performs no side effects at all.
+fn worker_entry_firewall(
+    thread_name: &str,
+    log: &DaemonLog,
+    shutdown: &AtomicBool,
+    worker_died: &AtomicBool,
+    worker: impl FnOnce(),
+) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(worker));
+    if let Err(payload) = outcome {
+        let summary = http::panic_payload_message(&payload);
+        log.log_worker_death(thread_name, &summary);
+        shutdown.store(true, Ordering::SeqCst);
+        worker_died.store(true, Ordering::SeqCst);
+    }
+}
+
+/// cfg(test) entry for the process-level worker-death test
+/// (tests_worker_death.rs, D11 ②): the REAL `run` path with the daemon.log
+/// injected into a temp dir and — when `arm_worker_probe` — this instance's
+/// registry probe armed, so the probe panics fire through the genuine
+/// serve/join/exit flow. No global static: the probe lives on the
+/// instance's registry, so parallel tests cannot cross-talk.
+#[cfg(test)]
+pub(super) fn run_for_test(args: DaemonArgs, log: DaemonLog, arm_worker_probe: bool) -> Result<()> {
+    serve(args, log, move || {
+        let registry = registry::Registry::new();
+        if arm_worker_probe {
+            registry.arm_worker_panic_probe();
+        }
+        registry
+    })
 }
 
 /// Bind the listen address. Failure is final (D6): the error carries the

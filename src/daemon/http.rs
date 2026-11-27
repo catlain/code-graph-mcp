@@ -52,6 +52,18 @@ pub fn worker_loop(
     log: DaemonLog,
     shutdown: Arc<AtomicBool>,
 ) {
+    // D11 ② (cfg(test)): per-instance panic probe. `take_worker_panic_probe`
+    // is read-and-clear, so when THIS instance's registry has the probe
+    // armed, EXACTLY ONE worker panics at loop entry and its peers proceed —
+    // the thread-entry firewall / process-level tests (tests_worker_death.rs)
+    // drive a REAL panic through the loop skeleton and then assert the D2
+    // drain: the surviving workers exit at their next poll on the shutdown
+    // flag. Instance state only — no global static, so parallel tests cannot
+    // cross-talk; not compiled outside test builds.
+    #[cfg(test)]
+    if registry.take_worker_panic_probe() {
+        panic!("panic probe: worker_loop entry (worker panic probe armed)");
+    }
     loop {
         match server.recv_timeout(POLL_INTERVAL) {
             Ok(Some(request)) => handle_request(request, &registry, &log),

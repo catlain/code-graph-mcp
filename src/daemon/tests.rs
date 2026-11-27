@@ -122,3 +122,61 @@ fn daemon_log_appends_timestamped_lines_without_clobbering() {
     assert!(lines[2].contains("bind failed"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The five-event vocabulary (D2 contract, mod.rs/log.rs headers) locked as
+/// a SET: each class has exactly one marker line; every line written must
+/// match exactly one marker, and the five samples must cover exactly the
+/// five classes — no sixth class, no ambiguous markers, none missing.
+#[test]
+fn daemon_log_event_classes_are_exactly_five() {
+    // Markers exactly as the production write sites emit them (mod.rs start
+    // / bind-failure, http/mcp.rs panic-defense, http.rs on_recv_error
+    // accept-death, log_worker_death worker-death).
+    const FIVE_CLASSES: [&str; 5] = [
+        "started listening on ",
+        "bind failed on ",
+        "panic defense triggered: ",
+        "accept thread exited, daemon shutting down: ",
+        "worker thread died: ",
+    ];
+
+    let dir = std::env::temp_dir().join(format!("cg-daemon-evt-classes-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("daemon.log");
+    let log = super::DaemonLog::at(path.clone());
+
+    // One line per class, through the same call shapes the production sites
+    // use.
+    log.write("started listening on 127.0.0.1:7717");
+    log.write("bind failed on 127.0.0.1:7718: cannot bind");
+    log.write("panic defense triggered: probe panic");
+    log.write("accept thread exited, daemon shutting down: recv error");
+    log.log_worker_death("daemon-worker-0", "probe panic");
+
+    let content = fs::read_to_string(&path).expect("log file must exist after writes");
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 5, "five events, five lines: {lines:?}");
+
+    let mut seen: Vec<&str> = Vec::new();
+    for line in &lines {
+        let event = &line[21..]; // strip the 20-char RFC3339 prefix + space
+        let hits: Vec<&str> =
+            FIVE_CLASSES.iter().copied().filter(|m| event.starts_with(m)).collect();
+        assert_eq!(
+            hits.len(),
+            1,
+            "each line must match EXACTLY ONE event class marker (a miss is a \
+             sixth class, a double hit is an ambiguous vocabulary): {line}"
+        );
+        seen.push(hits[0]);
+    }
+    seen.sort_unstable();
+    seen.dedup();
+    let mut expected = FIVE_CLASSES;
+    expected.sort_unstable();
+    assert_eq!(
+        seen, expected,
+        "the event class set must be exactly the five classes, none missing"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -16,6 +16,8 @@ use crate::mcp::server::McpServer;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// cfg(test) panic probe suffix (design D11): a root path ending in this
 /// reserved suffix makes `get_or_create` panic AT ENTRY — the daemon
@@ -36,6 +38,13 @@ pub struct Registry {
     /// A load failure degrades to `None` (FTS5-only) instead of killing
     /// the daemon — the same degraded mode a single-root server uses.
     embedding_model: Arc<Mutex<Option<EmbeddingModel>>>,
+    /// cfg(test) worker-loop panic probe (design D11 ②): when armed, every
+    /// `worker_loop` running THIS instance panics at loop entry, driving the
+    /// thread-entry firewall / process-level tests (tests_worker_death.rs).
+    /// Per-instance state on this config struct — never a global static — so
+    /// parallel tests each own their registry and cannot cross-talk.
+    #[cfg(test)]
+    worker_panic_probe: AtomicBool,
 }
 
 impl Default for Registry {
@@ -52,7 +61,29 @@ impl Registry {
             servers: Mutex::new(HashMap::new()),
             creating: Mutex::new(HashMap::new()),
             embedding_model: Arc::new(Mutex::new(EmbeddingModel::load().unwrap_or(None))),
+            #[cfg(test)]
+            worker_panic_probe: AtomicBool::new(false),
         }
+    }
+
+    /// Arm the per-instance worker-loop panic probe (D11 ②, test builds
+    /// only). The cfg(test) entry `run_for_test` passes a registry factory
+    /// that calls this, so a process-level test can fire the probe through
+    /// the REAL `run` path without touching production code.
+    #[cfg(test)]
+    pub(super) fn arm_worker_panic_probe(&self) {
+        self.worker_panic_probe.store(true, Ordering::SeqCst);
+    }
+
+    /// Probe readout at the `worker_loop` entry (D11 ②). Read-AND-CLEAR:
+    /// exactly ONE worker wins the `swap` and panics; every peer reads
+    /// `false` and proceeds, so the process-level test drives the D2 path
+    /// it asserts — one death event, the remaining workers exiting through
+    /// the shutdown flag at their next poll (a plain load would race all
+    /// workers into the panic instead).
+    #[cfg(test)]
+    pub(super) fn take_worker_panic_probe(&self) -> bool {
+        self.worker_panic_probe.swap(false, Ordering::SeqCst)
     }
 
     /// The root's server, creating it on first miss.
