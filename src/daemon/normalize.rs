@@ -38,22 +38,36 @@ pub fn normalize_root(query: Option<&str>) -> Result<PathBuf, String> {
 ///
 /// `std::fs::canonicalize` already unifies separators, drops a trailing
 /// separator and reports the drive letter in the filesystem's true case —
-/// `d:\a\b\` and `D:/a/b` land on the same text. The Windows `\\?\` verbatim
-/// prefix is stripped so the rest of the code (and `GET /health` output)
-/// sees a plain path. The trailing-separator trim afterwards is defensive:
-/// canonicalize normally leaves none, and a drive root (`X:\`) keeps its
-/// only legal spelling.
+/// `d:\a\b\` and `D:/a/b` land on the same text. The Windows verbatim
+/// prefix handling is [`normalize_verbatim`] so the rest of the code (and
+/// `GET /health` output) sees a plain path.
 fn canonicalize_root(path: &std::path::Path) -> Result<PathBuf, String> {
     let canonical = std::fs::canonicalize(path)
         .map_err(|e| format!("cannot canonicalize `root` {}: {e}", path.display()))?;
-    let text = canonical.to_string_lossy();
-    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    let normalized = if stripped.len() <= 3 && stripped.ends_with('\\') {
-        stripped.to_string()
-    } else {
-        stripped.trim_end_matches(['/', '\\']).to_string()
+    Ok(PathBuf::from(normalize_verbatim(&canonical.to_string_lossy())))
+}
+
+/// Pure string step over the canonical text `std::fs::canonicalize` produced
+/// (D4 / A4): unwind the verbatim prefix and apply the trailing-separator
+/// rule. No filesystem access — unit-testable as-is.
+///
+/// A network root keeps the `\\server\share` spelling the query arrived in:
+/// canonicalize spells it `\\?\UNC\server\share`, and a plain verbatim strip
+/// would corrupt the root key to `UNC\...`, so the `UNC\` part is unwound
+/// back to the leading double separator. A local drive keeps the existing
+/// plain-path strip (`\\?\C:\proj` → `C:\proj`). The trailing-separator trim
+/// afterwards is defensive: canonicalize normally leaves none, and a drive
+/// root (`X:\`) keeps its only legal spelling.
+fn normalize_verbatim(text: &str) -> String {
+    let unwound = match text.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(text).to_string(),
     };
-    Ok(PathBuf::from(normalized))
+    if unwound.len() <= 3 && unwound.ends_with('\\') {
+        unwound
+    } else {
+        unwound.trim_end_matches(['/', '\\']).to_string()
+    }
 }
 
 /// Percent-decode one query value: `%XX` hex escapes and `+` as space
@@ -138,6 +152,57 @@ mod tests {
         assert_eq!(a.to_string_lossy(), expected);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D4: canonicalize spells a network root `\\?\UNC\server\share\proj`;
+    /// the root key must come back in the plain `\\server\share` form the
+    /// query arrived in — verbatim prefix unwound, not stripped (a plain
+    /// strip corrupts the key to `UNC\...`). Pure string step: the input is
+    /// the text `std::fs::canonicalize` produces for a live share, no
+    /// filesystem access here.
+    #[test]
+    fn unc_root_unwinds_to_plain_share_form() {
+        let out = normalize_verbatim(r"\\?\UNC\server\share\proj");
+        assert_eq!(out, r"\\server\share\proj", "UNC root key must keep the leading `\\\\`");
+    }
+
+    /// D4: a trailing separator on a UNC root is trimmed like on a local
+    /// drive; the share prefix itself survives.
+    #[test]
+    fn unc_root_trailing_separator_is_trimmed() {
+        let out = normalize_verbatim(r"\\?\UNC\server\share\proj\");
+        assert_eq!(out, r"\\server\share\proj");
+    }
+
+    /// D4: the filesystem's true letter case of the share path is kept —
+    /// unwinding only touches the verbatim prefix, never the text after it.
+    #[test]
+    fn unc_share_letter_case_is_preserved() {
+        let out = normalize_verbatim(r"\\?\UNC\Srv\Share");
+        assert_eq!(out, r"\\Srv\Share");
+    }
+
+    /// D4 baseline: a VerbatimDisk path keeps the existing plain-path strip.
+    #[test]
+    fn verbatim_disk_prefix_is_stripped() {
+        let out = normalize_verbatim(r"\\?\C:\proj");
+        assert_eq!(out, r"C:\proj");
+    }
+
+    /// D4 baseline: a verbatim drive root keeps its trailing separator
+    /// (the only legal way to spell `X:\`).
+    #[test]
+    fn verbatim_drive_root_keeps_trailing_separator() {
+        let out = normalize_verbatim(r"\\?\C:\");
+        assert_eq!(out, r"C:\");
+    }
+
+    /// Text without a verbatim prefix (already plain) passes through
+    /// unchanged — the unwrap_or branch.
+    #[test]
+    fn plain_text_is_a_fixed_point() {
+        let out = normalize_verbatim(r"C:\proj");
+        assert_eq!(out, r"C:\proj");
     }
 
     /// A drive-root spelling keeps its trailing separator (the only legal
