@@ -739,7 +739,16 @@ auto-update to overwrite it on the next upstream release.)
 
 3. **Deploy the fork binary** — copy `target/release/code-graph-mcp.exe` to
    `~/.cache/code-graph/bin/code-graph-mcp-fork.exe`. The upstream
-   `code-graph-mcp.exe` is not touched, so no `.bak` is needed.
+   `code-graph-mcp.exe` is not touched, so no `.bak` is needed. When
+   redeploying over a running instance, first disable the task
+   (`schtasks /Change /TN code-graph-daemon /DISABLE`) and end its running
+   instance (`schtasks /End /TN code-graph-daemon`), then confirm with
+   `tasklist` that the `code-graph-mcp-fork.exe` process is gone (in one
+   observed run it outlived `/End`, exit code 0, and had to be killed by
+   PID) before swapping the file and re-running step 4 (`-StartNow`): under
+   `IgnoreNew` a new instance will not start while the old one lives, a
+   running exe cannot be overwritten, and the repeat trigger could
+   otherwise relaunch the daemon mid-copy from a half-swapped file.
 
 4. **Register and start the watchdog task**:
 
@@ -811,6 +820,16 @@ stdio entry's `command` back to `code-graph-mcp`, and restart the session —
 it falls back to the global stdio entry immediately. To retire the daemon
 itself: `scripts/windows/register-daemon-task.ps1 -Unregister` (optionally
 restore the upstream binary from `.bak` if you used the in-place variant).
+
+For a binary-level rollback of the fork build itself, keep the currently
+deployed binary as `code-graph-mcp-fork.exe.bak-<timestamp>` in the same
+directory before redeploying. To roll back: `schtasks /End /TN
+`code-graph-daemon`, make sure the `code-graph-mcp-fork.exe` process is gone
+(see the redeploy note above), copy the `.bak-<timestamp>` file over
+`code-graph-mcp-fork.exe`, re-run `register-daemon-task.ps1 -StartNow`,
+and re-check `curl -m 10 http://127.0.0.1:7717/health`. This is a
+minutes-level operation and does not touch the projects' `url` entries or
+the global stdio entry (that is the form-level rollback described above).
 
 ## Development
 
