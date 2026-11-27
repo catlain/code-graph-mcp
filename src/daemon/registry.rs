@@ -17,6 +17,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// cfg(test) panic probe suffix (design D11): a root path ending in this
+/// reserved suffix makes `get_or_create` panic AT ENTRY — the daemon
+/// panic-firewall tests (src/daemon/tests.rs) need a deterministic panic
+/// in the pre-handling segment of the transport chain. A user path never
+/// ends in this suffix; compiled into test builds only.
+#[cfg(test)]
+pub(super) const PANIC_PROBE_SUFFIX: &str = "__panic_probe__";
+
 pub struct Registry {
     servers: Mutex<HashMap<PathBuf, Arc<Mutex<McpServer>>>>,
     /// Per-root creation locks, allocated on demand and kept (one tiny
@@ -53,6 +61,13 @@ impl Registry {
     /// mutexes is a panic inside `from_project_root`, which does not corrupt
     /// the map (an entry is inserted only after successful construction).
     pub fn get_or_create(&self, root: &Path) -> anyhow::Result<Arc<Mutex<McpServer>>> {
+        // Panic probe (see PANIC_PROBE_SUFFIX): must fire BEFORE any index
+        // state is touched so the firewall test exercises a panic in the
+        // pre-handling segment deterministically (D11).
+        #[cfg(test)]
+        if root.to_string_lossy().ends_with(PANIC_PROBE_SUFFIX) {
+            panic!("panic probe: get_or_create entry for {}", root.display());
+        }
         if let Some(server) = self.lock_servers().get(root) {
             return Ok(Arc::clone(server));
         }

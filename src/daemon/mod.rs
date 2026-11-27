@@ -32,6 +32,8 @@ mod tests;
 #[cfg(test)]
 mod tests_concurrency;
 #[cfg(test)]
+mod tests_panic;
+#[cfg(test)]
 mod tests_shutdown;
 
 pub use log::DaemonLog;
