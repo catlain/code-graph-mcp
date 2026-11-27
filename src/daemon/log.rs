@@ -1,8 +1,9 @@
 //! daemon.log writer (1.1).
 //!
-//! Exactly four events land here: successful start (with listen address),
+//! Exactly five events land here: successful start (with listen address),
 //! bind failure, panic-defense trigger, accept-thread death (daemon
-//! shutdown) — one timestamped line each, append-only, never rotated.
+//! shutdown), worker-thread death (a panic escaped the worker's entry
+//! firewall, D2) — one timestamped line each, append-only, never rotated.
 //!
 //! The path is injectable: production uses
 //! `%LOCALAPPDATA%\code-graph\daemon.log` ([`DaemonLog::default_path`]),
@@ -13,7 +14,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-/// Append-only writer for the daemon's three-event log.
+/// Append-only writer for the daemon's five-event log.
 #[derive(Clone)]
 pub struct DaemonLog {
     path: Option<PathBuf>,
@@ -47,8 +48,25 @@ impl DaemonLog {
             .append(true)
             .open(path);
         if let Ok(mut file) = opened {
-            let _ = writeln!(file, "{} {}", rfc3339_utc_now(), event);
+            // D9: assemble the whole line first, then ONE write_all —
+            // writeln! emits the format pieces as separate writes, and
+            // concurrent appends from multiple workers could interleave
+            // mid-line. A single write call on an append-mode handle is
+            // atomic (O_APPEND semantics; one FILE_APPEND_DATA syscall on
+            // Windows).
+            let line = format!("{} {}\n", rfc3339_utc_now(), event);
+            let _ = file.write_all(line.as_bytes());
         }
+    }
+
+    /// Worker-thread death (D2): the entry firewall in [`run`](super::run)
+    /// caught a panic escaping `worker_loop`. Carries the thread name and
+    /// the panic summary; the remaining workers drain via the shutdown
+    /// flag and the process exits nonzero.
+    pub fn log_worker_death(&self, thread_name: &str, panic_summary: &str) {
+        self.write(&format!(
+            "worker thread died: {thread_name}: {panic_summary}"
+        ));
     }
 }
 

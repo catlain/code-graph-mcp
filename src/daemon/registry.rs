@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 /// cfg(test) panic probe suffix (design D11): a root path ending in this
 /// reserved suffix makes `get_or_create` panic AT ENTRY — the daemon
-/// panic-firewall tests (src/daemon/tests.rs) need a deterministic panic
+/// panic-firewall tests (src/daemon/tests_panic.rs) need a deterministic panic
 /// in the pre-handling segment of the transport chain. A user path never
 /// ends in this suffix; compiled into test builds only.
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Daemon run log: daily-rotated tracing file layer + retention sweep.
 //!
-//! Separate from [`super::log`] (the four-event lifecycle contract): this is
+//! Separate from [`super::log`] (the five-event lifecycle contract): this is
 //! the operational firehose, bound in `main.rs` as a daily-rotating file under
 //! `%LOCALAPPDATA%\code-graph\logs\`; the retention sweep
 //! ([`sweep_stale_run_logs`]) runs at startup. Best-effort throughout, same

@@ -25,6 +25,9 @@ mod mcp;
 mod wire;
 
 use self::mcp::handle_mcp;
+// Re-exported for the thread-entry firewall in `mod.rs` (D2): `wire` is a
+// private submodule, but the parent needs the panic payload decoder.
+pub(super) use self::wire::panic_payload_message;
 use self::wire::respond;
 
 /// How long an idle worker parks in `recv_timeout` before re-checking the

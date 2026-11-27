@@ -12,11 +12,14 @@
 //!   `Mcp-Session-Id` header anywhere in the responses.
 //! * Request bodies run under the same transport-level `catch_unwind` the
 //!   stdio loop in `main.rs` uses: a handler panic becomes a JSON-RPC
-//!   `-32603` (id lost post-unwind, so `null`), the process keeps serving.
-//! * Exactly four events are appended to `%LOCALAPPDATA%\code-graph\daemon.log`
+//!   `-32603` with the extracted request id echoed back (`null` only if no
+//!   id was extracted), the process keeps serving.
+//! * Exactly five events are appended to `%LOCALAPPDATA%\code-graph\daemon.log`
 //!   (never rotated, one timestamped line each): successful start, bind
-//!   failure, panic-defense trigger, accept-thread death (shutdown). The
-//!   path is injectable so tests write to a temp dir instead of the real log.
+//!   failure, panic-defense trigger, accept-thread death (shutdown),
+//!   worker-thread death (a panic escaped the worker's entry firewall, D2).
+//!   The path is injectable so tests write to a temp dir instead of the
+//!   real log.
 //!
 //! Dependency direction (tests/hardening.rs `FORBIDDEN_EDGES`): this module
 //! may borrow `mcp::server` / `mcp::protocol` / `utils`, never `cli` — the
@@ -47,8 +50,9 @@ use std::sync::Arc;
 /// an error, never a re-roll.
 pub const DEFAULT_PORT: u16 = 7717;
 
-/// Worker threads, each running its own `recv()` loop on the shared server
-/// (tiny_http supports concurrent `recv` from multiple threads).
+/// Worker threads, each running its own `recv_timeout` poll loop on the
+/// shared server (tiny_http supports concurrent receives from multiple
+/// threads).
 pub const WORKER_THREADS: usize = 4;
 
 /// CLI surface for `code-graph-mcp daemon`.
@@ -86,35 +90,74 @@ pub fn run(args: DaemonArgs) -> Result<()> {
     eprintln!("[code-graph] daemon listening on {addr}");
 
     let registry = Arc::new(registry::Registry::new());
-    // Shared shutdown flag: raised ONLY by the accept-thread-death path in
-    // `on_recv_error` (http.rs). Workers poll it between requests, so an
-    // in-flight request always finishes before its worker exits.
+    // Shared shutdown flag: raised by the accept-thread-death path in
+    // `on_recv_error` (http.rs) or by a worker's entry firewall below (D2).
+    // Workers poll it between requests, so an in-flight request always
+    // finishes before its worker exits.
     let shutdown = Arc::new(AtomicBool::new(false));
+    // Set alongside `shutdown` when the cause is a worker panic, so the
+    // final exit message can name the real cause (accept-thread death vs
+    // worker termination).
+    let worker_died = Arc::new(AtomicBool::new(false));
     let workers: Vec<std::thread::JoinHandle<()>> = (0..WORKER_THREADS)
         .map(|i| {
             let server = Arc::clone(&server);
             let registry = Arc::clone(&registry);
             let log = log.clone();
             let shutdown = Arc::clone(&shutdown);
+            let worker_died = Arc::clone(&worker_died);
             std::thread::Builder::new()
                 .name(format!("daemon-worker-{i}"))
-                .spawn(move || http::worker_loop(server, registry, log, shutdown))
+                .spawn(move || {
+                    // D2: thread-entry firewall. A panic escaping
+                    // `worker_loop` is process-level failure: log it, raise
+                    // the flags, and return; the remaining workers see the
+                    // flag at their next poll and drain after any in-flight
+                    // request.
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        http::worker_loop(server, registry, log.clone(), shutdown.clone())
+                    }));
+                    if let Err(payload) = outcome {
+                        let name =
+                            std::thread::current().name().unwrap_or("<unnamed>").to_string();
+                        let summary = http::panic_payload_message(&payload);
+                        log.log_worker_death(&name, &summary);
+                        shutdown.store(true, Ordering::SeqCst);
+                        worker_died.store(true, Ordering::SeqCst);
+                    }
+                })
                 .map_err(|e| anyhow::anyhow!("daemon: failed to spawn worker {i}: {e}"))
         })
         .collect::<Result<Vec<_>>>()?;
 
     // Drain every worker. Each exits only after finishing any in-flight
     // request (flag checked between requests), so the joins below are also
-    // the in-flight drain.
+    // the in-flight drain. A residual Err — a thread death that escaped the
+    // entry firewall above (e.g. a panic inside the death-logging path
+    // itself) — is logged and fatal too.
     for worker in workers {
-        let _ = worker.join();
+        let name = worker.thread().name().unwrap_or("<unnamed>").to_string();
+        if let Err(payload) = worker.join() {
+            let summary = http::panic_payload_message(&payload);
+            log.log_worker_death(&name, &summary);
+            let message = format!(
+                "daemon: worker thread {name} died uncaught by its entry firewall; \
+                 exiting nonzero so the task scheduler can restart us"
+            );
+            log.write(&message);
+            anyhow::bail!("{message}");
+        }
     }
-    // Accept-thread death is the only reason the flag is raised: the process
-    // can never accept again, so exit NONZERO and let the task scheduler's
-    // next repetition pull us back up.
+    // The flag can be raised by either process-level cause: accept-thread
+    // death (the process can never accept again) or a worker panic (D2).
+    // Either way exit NONZERO and let the task scheduler's next repetition
+    // pull us back up; the message names the cause.
     if shutdown.load(Ordering::SeqCst) {
-        let message =
-            "daemon: accept thread exited; exiting nonzero so the task scheduler can restart us";
+        let message = if worker_died.load(Ordering::SeqCst) {
+            "daemon: worker thread panicked; exiting nonzero so the task scheduler can restart us"
+        } else {
+            "daemon: accept thread exited; exiting nonzero so the task scheduler can restart us"
+        };
         log.write(message);
         anyhow::bail!("{message}");
     }

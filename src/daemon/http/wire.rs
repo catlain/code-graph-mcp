@@ -62,7 +62,11 @@ pub(super) fn error_body(code: i32, message: &str, id: Value) -> String {
 /// `&(dyn Any + Send)` LOSES the downcast ability on this toolchain
 /// (vtable mismatch — empirically verified; both downcasts return None
 /// through that coercion, while the Box-bound call path succeeds).
-pub(super) fn panic_payload_message(panic: &Box<dyn std::any::Any + Send>) -> String {
+// `pub(in crate::daemon)`: also re-exported by `super` (http.rs) for the
+// worker thread-entry firewall in `mod.rs` (D2).
+pub(in crate::daemon) fn panic_payload_message(
+    panic: &Box<dyn std::any::Any + Send>,
+) -> String {
     panic
         .downcast_ref::<&str>()
         .map(|s| (*s).to_string())
